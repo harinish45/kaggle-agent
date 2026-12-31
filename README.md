@@ -66,6 +66,12 @@ kaggle-agent pes-select --candidates candidates.json --temp 1.0
 
 # Shallow-clone all 10 upstream specialist repos locally (respects upstream licenses)
 kaggle-agent sync-specialists --dest .kaggle-agent/specialists
+
+# Verify local installation status of all 10 specialist repos + memory store
+kaggle-agent doctor
+
+# Run the unified 10-specialist MasterEngine pipeline under offline TokenGuard
+kaggle-agent master --competition glass-2026 --modality tabular --metric accuracy --csv path/to/train.csv --target Type --live
 ```
 
 ## Quick Start

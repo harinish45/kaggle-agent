@@ -38,6 +38,7 @@ from kaggle_agent.l4_model.errors import ExitCode
 from kaggle_agent.l4_model.memory import MetricDirection, Outcome
 from kaggle_agent.l4_model.messages import ContextMessage, GuardDecision, Priority
 from kaggle_agent.l4_model.specialists import ApprovalStatus, TaskModality
+from kaggle_agent.l6_guard.master import MasterEngine
 from kaggle_agent.l6_guard.orchestrator import MetaOrchestrator
 from kaggle_agent.l6_guard.preflight import PreflightGuard
 from kaggle_agent.l6_guard.self_improve import SelfImprovementEngine
@@ -277,6 +278,24 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--dest", default=".kaggle-agent/specialists")
     p_sync.add_argument("--only", help="Optional single specialist ID to clone.")
     p_sync.add_argument("--dry-run", action="store_true")
+
+    p_doc = sub.add_parser("doctor", help="Verify local installation status of all 10 specialist repos and memory store.")
+    p_doc.add_argument("--specialists-dir", default=".kaggle-agent/specialists")
+
+    p_master = sub.add_parser("master", help="Run the unified 10-specialist MasterEngine pipeline under TokenGuard.")
+    p_master.add_argument("--competition", required=True)
+    p_master.add_argument("--modality", choices=[m.value.lower() for m in TaskModality], required=True)
+    p_master.add_argument("--metric", required=True)
+    p_master.add_argument("--direction", choices=["maximize", "minimize"], default="maximize")
+    p_master.add_argument("--csv", help="Optional path to local train CSV for safe offline profiling.")
+    p_master.add_argument("--target", default="target")
+    p_master.add_argument("--submission-file", default="./submission.csv")
+    p_master.add_argument("--live", action="store_true")
+    p_master.add_argument("--cold-start", action="store_true")
+    p_master.add_argument("--lite", action="store_true")
+    p_master.add_argument("--model")
+    p_master.add_argument("--session-id", default="master")
+    p_master.add_argument("--specialists-dir", default=".kaggle-agent/specialists")
     return parser
 
 
@@ -425,6 +444,34 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         with MemoryStore(cfg.db_path) as store:
             engine = SelfImprovementEngine(cfg, store, audit=audit)
             orchestrator = MetaOrchestrator(cfg, store, audit=audit)
+
+            if args.command == "doctor":
+                master = MasterEngine(cfg, store, specialists_dir=args.specialists_dir, audit=audit)
+                _emit_json(master.doctor())
+                return int(ExitCode.OK)
+
+            if args.command == "master":
+                master = MasterEngine(cfg, store, specialists_dir=args.specialists_dir, audit=audit)
+                res = master.run(
+                    competition=args.competition,
+                    modality=TaskModality(args.modality.upper()),
+                    metric=args.metric,
+                    direction=args.direction,
+                    csv_path=args.csv,
+                    target_column=args.target,
+                    submission_file=args.submission_file,
+                    is_live=args.live,
+                    is_cold_start=args.cold_start,
+                    is_lite=args.lite,
+                    model_id=args.model,
+                    session_id=args.session_id,
+                )
+                _emit_json(res.to_dict())
+                return (
+                    int(ExitCode.BUDGET_REJECTED)
+                    if res.decision == GuardDecision.REJECT
+                    else int(ExitCode.OK)
+                )
 
             if args.command == "specialists":
                 _emit_json({"count": len(SPECIALIST_REGISTRY), "specialists": [s.to_dict() for s in SPECIALIST_REGISTRY]})

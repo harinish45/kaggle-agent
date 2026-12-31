@@ -3,6 +3,13 @@
 All notable changes to this project will be documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - 2026-12-31
+
+### Added
+- L2 filesystem adapter (`src/kaggle_agent/l2_adapter/specialists_fs.py`) with path-traversal protection inspecting locally installed specialist repos, licenses, READMEs, manifests, and entrypoints.
+- L6 unified `MasterEngine` (`src/kaggle_agent/l6_guard/master.py`) combining all 10 specialists, safe CSV profiling, MLExpert/AutoKaggle/MLE-STAR/AutoMLGen factory specs, CoMind Idea Pool, self-improvement memory, MCGS/PES parameters, offline TokenGuard pre-flight (`ALLOW | SHRINK | REJECT`), and hash-chained audit logging.
+- CLI subcommands `doctor` and `master` plus tests in `tests/test_master.py`.
+
 ## [0.3.0] - 2026-12-31
 
 ### Added
