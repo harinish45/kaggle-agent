@@ -1,0 +1,18 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
+
+## [0.1.0] - 2026-12-31
+
+### Added
+- Reverse-engineered workflow from `MSNP1381/kaggle-Agent` into strict L1–L7 layered Python stdlib architecture.
+- L4 immutable domain models (`WorkflowState` FSM, `ContextMessage`, `CompactionManifest`, `Episode`, `Lesson`, `StrategyStats`, `AgentConfig`).
+- L5 pure policy engine for deterministic TokenGuard budgets and EMA self-improvement promotion/demotion.
+- L3 pure strategies: idempotent TokenGuard compaction ladder, offline BM25 retrieval, error categorization & lesson extraction, and adaptive task planner.
+- L2 adapters: injectable `Clock`, fail-safe `ResilientTokenizer`, and safe offline CSV profiler.
+- L1 persistence: SQLite WAL `MemoryStore`, rolling LRU `SessionLedger`, and redacted hash-chained `AuditLogger`.
+- L6 orchestrators: offline `PreflightGuard` (`ALLOW | SHRINK | REJECT`) and `SelfImprovementEngine`.
+- L7 thin CLI (`init`, `profile`, `plan`, `check`, `record`, `enhance`, `lessons`, `evolve`, `status`).
+- Multi-CLI portable plugin bundle (`plugin/SKILL.md`, Claude Code, Codex, OpenCode, `plugin/install.py`).
+- Unit tests and AST layer-boundary enforcement test suite.

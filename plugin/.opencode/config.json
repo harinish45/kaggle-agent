@@ -1,0 +1,19 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugin": ["kaggle-agent"],
+  "instructions": ["plugin/SKILL.md"],
+  "commands": {
+    "kaggle-plan": {
+      "description": "Generate a self-improving Kaggle plan",
+      "template": "Run `kaggle-agent plan --competition $1 --metric $2` and present the prioritized plan."
+    },
+    "kaggle-enhance": {
+      "description": "Retrieve top promoted lessons and few-shots",
+      "template": "Run `kaggle-agent enhance --query \"$1\"` and apply the retrieved lessons."
+    },
+    "kaggle-evolve": {
+      "description": "Show self-improvement strategy evolution report",
+      "template": "Run `kaggle-agent evolve` and summarize promoted vs demoted strategies."
+    }
+  }
+}

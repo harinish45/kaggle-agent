@@ -1,0 +1,312 @@
+"""Thin CLI composition root for kaggle-agent."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import tomllib
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence
+
+from kaggle_agent.l1_persistence.audit import AuditLogger
+from kaggle_agent.l1_persistence.store import MemoryStore
+from kaggle_agent.l2_adapter.dataset import profile_csv
+from kaggle_agent.l4_model.config import (
+    AgentConfig,
+    EvolutionConfig,
+    ModelSpec,
+    TokenGuardConfig,
+)
+from kaggle_agent.l4_model.errors import ExitCode
+from kaggle_agent.l4_model.memory import MetricDirection, Outcome
+from kaggle_agent.l4_model.messages import ContextMessage, GuardDecision, Priority
+from kaggle_agent.l6_guard.preflight import PreflightGuard
+from kaggle_agent.l6_guard.self_improve import SelfImprovementEngine
+
+
+def _find_config_file(explicit: Optional[str]) -> Optional[Path]:
+    if explicit:
+        path = Path(explicit)
+        if not path.is_file():
+            raise FileNotFoundError(f"Config file not found: {path}")
+        return path
+    candidates = [
+        Path.cwd() / "kaggle_agent.toml",
+        Path.home() / ".config" / "kaggle-agent" / "config.toml",
+        Path(__file__).resolve().parents[3] / "kaggle_agent.toml",
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def load_config(config_path: Optional[str] = None) -> AgentConfig:
+    """Load config with precedence: env vars > explicit/cwd TOML > user TOML > repo default."""
+    raw: Dict[str, Any] = {}
+    found = _find_config_file(config_path)
+    if found is not None:
+        with found.open("rb") as handle:
+            raw = tomllib.load(handle)
+
+    agent_raw = raw.get("agent", {})
+    tg_raw = raw.get("tokenguard", {})
+    models_raw = raw.get("models", {})
+
+    models: Dict[str, ModelSpec] = {}
+    for mid, mdata in models_raw.items():
+        models[mid] = ModelSpec(
+            model_id=mid,
+            context_window=int(mdata["context_window"]),
+            output_reserve=int(mdata["output_reserve"]),
+        )
+
+    db_path = os.getenv("KAGGLE_AGENT_DB_PATH") or str(
+        agent_raw.get("db_path", ".kaggle-agent/memory.sqlite3")
+    )
+    audit_path = os.getenv("KAGGLE_AGENT_AUDIT_PATH") or str(
+        agent_raw.get("audit_path", ".kaggle-agent/audit.jsonl")
+    )
+    default_model = os.getenv("KAGGLE_AGENT_MODEL") or str(
+        agent_raw.get("default_model", "claude-sonnet-4")
+    )
+
+    return AgentConfig(
+        default_model=default_model,
+        db_path=db_path,
+        audit_path=audit_path,
+        max_code_iterations=int(agent_raw.get("max_code_iterations", 4)),
+        max_session_tokens=int(
+            os.getenv("KAGGLE_AGENT_SESSION_LIMIT")
+            or agent_raw.get("max_session_tokens", 250000)
+        ),
+        tokenguard=TokenGuardConfig(
+            safety_margin_ratio=float(
+                os.getenv("KAGGLE_AGENT_SAFETY_MARGIN")
+                or tg_raw.get("safety_margin_ratio", 0.08)
+            ),
+            default_output_reserve=int(
+                os.getenv("KAGGLE_AGENT_OUTPUT_RESERVE")
+                or tg_raw.get("default_output_reserve", 4096)
+            ),
+            default_context_window=int(tg_raw.get("default_context_window", 128000)),
+            chars_per_token=float(tg_raw.get("chars_per_token", 3.2)),
+            max_tool_output_chars=int(tg_raw.get("max_tool_output_chars", 1200)),
+        ),
+        evolution=EvolutionConfig(
+            min_promotion_runs=int(agent_raw.get("min_promotion_runs", 2)),
+            promotion_min_success_rate=float(agent_raw.get("promotion_min_success_rate", 0.60)),
+            demotion_max_success_rate=float(agent_raw.get("demotion_max_success_rate", 0.30)),
+            ema_alpha=float(agent_raw.get("ema_alpha", 0.35)),
+            max_lessons_per_prompt=int(agent_raw.get("max_lessons_per_prompt", 6)),
+            max_few_shots_per_prompt=int(agent_raw.get("max_few_shots_per_prompt", 4)),
+        ),
+        models=models,
+    )
+
+
+def _emit_json(payload: Dict[str, Any]) -> None:
+    print(json.dumps(payload, indent=2, sort_keys=False))
+
+
+def _load_messages(input_path: str) -> List[ContextMessage]:
+    with Path(input_path).open("r", encoding="utf-8") as handle:
+        data = json.load(handle)
+    raw_msgs = data.get("messages", [])
+    messages: List[ContextMessage] = []
+    for idx, item in enumerate(raw_msgs):
+        messages.append(
+            ContextMessage(
+                id=str(item.get("id", f"msg-{idx}")),
+                role=str(item.get("role", "user")),
+                content=str(item.get("content", "")),
+                priority=Priority(str(item.get("priority", "NORMAL")).upper()),
+                turn_index=int(item.get("turn_index", idx)),
+                pinned=bool(item.get("pinned", False)),
+            )
+        )
+    return messages
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="kaggle-agent",
+        description="Self-improving, TokenGuard-enforced Kaggle ML agent CLI.",
+    )
+    parser.add_argument("--config", help="Optional path to kaggle_agent.toml")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("init", help="Initialize local SQLite memory store and audit log.")
+
+    p_profile = sub.add_parser("profile", help="Safely profile a local CSV dataset.")
+    p_profile.add_argument("--csv", required=True, help="Path to CSV file.")
+    p_profile.add_argument("--target", help="Optional target column name.")
+    p_profile.add_argument("--max-rows", type=int, default=100000)
+
+    p_plan = sub.add_parser("plan", help="Generate a self-improving Kaggle plan.")
+    p_plan.add_argument("--competition", required=True)
+    p_plan.add_argument("--metric", required=True)
+
+    p_check = sub.add_parser("check", help="Run TokenGuard offline pre-flight check.")
+    p_check.add_argument("--input", required=True, help="JSON file with messages array.")
+    p_check.add_argument("--model", help="Model ID configured in kaggle_agent.toml.")
+    p_check.add_argument("--session-id", default="default")
+
+    p_record = sub.add_parser("record", help="Record an ML episode and evolve strategy weights.")
+    p_record.add_argument("--competition", required=True)
+    p_record.add_argument("--task-type", required=True)
+    p_record.add_argument("--strategy", required=True)
+    p_record.add_argument("--task-desc", default="")
+    p_record.add_argument("--code-summary", required=True)
+    p_record.add_argument("--metric-name", required=True)
+    p_record.add_argument("--direction", choices=["maximize", "minimize"], default="maximize")
+    p_record.add_argument("--metric-before", type=float)
+    p_record.add_argument("--metric-after", type=float)
+    p_record.add_argument(
+        "--outcome",
+        choices=["improved", "succeeded", "regressed", "failed"],
+        required=True,
+    )
+    p_record.add_argument("--tokens-used", type=int, required=True)
+    p_record.add_argument("--iterations", type=int, default=1)
+    p_record.add_argument("--error", default="")
+
+    p_enhance = sub.add_parser("enhance", help="Retrieve promoted lessons & few-shot episodes for a task.")
+    p_enhance.add_argument("--query", required=True)
+    p_enhance.add_argument("--task-type")
+
+    p_lessons = sub.add_parser("lessons", help="List learned lessons.")
+    p_lessons.add_argument("--task-type")
+
+    sub.add_parser("evolve", help="Show strategy promotion/demotion report.")
+    sub.add_parser("status", help="Show local memory store summary.")
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        cfg = load_config(args.config)
+        audit = AuditLogger(cfg.audit_path)
+
+        if args.command == "profile":
+            profile = profile_csv(args.csv, target_column=args.target, max_rows=args.max_rows)
+            _emit_json(profile.to_dict())
+            return int(ExitCode.OK)
+
+        if args.command == "check":
+            messages = _load_messages(args.input)
+            guard = PreflightGuard(cfg, audit=audit)
+            result = guard.evaluate(
+                messages=messages,
+                model_id=args.model,
+                session_id=args.session_id,
+            )
+            _emit_json(result.to_dict())
+            return (
+                int(ExitCode.BUDGET_REJECTED)
+                if result.decision == GuardDecision.REJECT
+                else int(ExitCode.OK)
+            )
+
+        with MemoryStore(cfg.db_path) as store:
+            engine = SelfImprovementEngine(cfg, store, audit=audit)
+
+            if args.command == "init":
+                _emit_json(
+                    {
+                        "status": "initialized",
+                        "dbPath": cfg.db_path,
+                        "auditPath": cfg.audit_path,
+                        "defaultModel": cfg.default_model,
+                    }
+                )
+                return int(ExitCode.OK)
+
+            if args.command == "plan":
+                tasks = engine.generate_plan(args.competition, args.metric)
+                _emit_json(
+                    {
+                        "competition": args.competition,
+                        "metric": args.metric,
+                        "tasks": [t.to_dict() for t in tasks],
+                    }
+                )
+                return int(ExitCode.OK)
+
+            if args.command == "record":
+                recorded = engine.record_episode(
+                    competition=args.competition,
+                    task_type=args.task_type,
+                    strategy_name=args.strategy,
+                    task_description=args.task_desc or args.code_summary,
+                    code_summary=args.code_summary,
+                    metric_name=args.metric_name,
+                    metric_direction=MetricDirection(args.direction.upper()),
+                    outcome=Outcome(args.outcome.upper()),
+                    tokens_used=args.tokens_used,
+                    iterations_to_pass=args.iterations,
+                    metric_before=args.metric_before,
+                    metric_after=args.metric_after,
+                    error_message=args.error,
+                )
+                _emit_json(recorded.to_dict())
+                return int(ExitCode.OK)
+
+            if args.command == "enhance":
+                ctx = engine.retrieve_context(args.query, task_type=args.task_type)
+                _emit_json(ctx)
+                return int(ExitCode.OK)
+
+            if args.command == "lessons":
+                lessons = store.list_lessons(task_type=args.task_type)
+                _emit_json(
+                    {
+                        "lessons": [
+                            {
+                                "lessonId": l.lesson_id,
+                                "taskType": l.task_type,
+                                "strategy": l.strategy_name,
+                                "status": l.status.value,
+                                "confidence": l.confidence,
+                                "evidenceCount": l.evidence_count,
+                                "rule": l.rule_text,
+                            }
+                            for l in lessons
+                        ]
+                    }
+                )
+                return int(ExitCode.OK)
+
+            if args.command == "evolve":
+                _emit_json(engine.evolution_report())
+                return int(ExitCode.OK)
+
+            if args.command == "status":
+                episodes = store.list_episodes(limit=1000)
+                lessons = store.list_lessons(limit=1000)
+                report = engine.evolution_report()
+                _emit_json(
+                    {
+                        "dbPath": cfg.db_path,
+                        "episodeCount": len(episodes),
+                        "lessonCount": len(lessons),
+                        "strategies": report["totalStrategies"],
+                        "promoted": report["promotedCount"],
+                        "demoted": report["demotedCount"],
+                    }
+                )
+                return int(ExitCode.OK)
+
+        return int(ExitCode.ERROR)
+    except Exception as exc:
+        _emit_json({"error": {"code": type(exc).__name__, "message": str(exc)}})
+        return int(ExitCode.ERROR)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

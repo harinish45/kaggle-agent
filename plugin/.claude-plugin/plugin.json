@@ -1,0 +1,20 @@
+{
+  "name": "kaggle-agent",
+  "version": "0.1.0",
+  "description": "Self-improving, TokenGuard-enforced Kaggle ML agent plugin for Claude Code, Codex, OpenCode, Gemini CLI, and Antigravity.",
+  "skills": [
+    "../SKILL.md"
+  ],
+  "commands": {
+    "init": "kaggle-agent init",
+    "profile": "kaggle-agent profile",
+    "plan": "kaggle-agent plan",
+    "enhance": "kaggle-agent enhance",
+    "check": "kaggle-agent check",
+    "record": "kaggle-agent record",
+    "evolve": "kaggle-agent evolve",
+    "lessons": "kaggle-agent lessons",
+    "status": "kaggle-agent status"
+  },
+  "license": "MIT"
+}
