@@ -3,6 +3,15 @@
 All notable changes to this project will be documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-12-31
+
+### Added
+- Lifted real **MLEvolve** (Apache-2.0) MCGS primitives into `src/kaggle_agent/l3_strategy/mcgs.py`: UCT scoring, Beta posterior mean, piecewise exploration decay, branch-diverse Top-K selection, stagnation detection, and cross-branch fusion triggers.
+- Lifted real **LoongFlow** (Apache-2.0) PES selection primitives into `src/kaggle_agent/l3_strategy/pes.py`: structural population diversity metric, diversity-driven adaptive temperature control, and numerically stable Boltzmann selection.
+- Lifted **MLExpert** Task Factory, **AutoKaggle** 6-phase tabular pipeline, **MLE-STAR** cold-start query builder, and **AutoMLGen** domain priors into `src/kaggle_agent/l3_strategy/factory.py`.
+- Added CLI subcommands: `factory`, `mcgs-eval`, `pes-select`, and `sync-specialists` (shallow-clones all 10 upstream specialist repos into `.kaggle-agent/specialists/`).
+- Added unit and CLI tests in `tests/test_lifted_engines.py`.
+
 ## [0.2.0] - 2026-12-31
 
 ### Added

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import subprocess
 import sys
 import tomllib
 from pathlib import Path
@@ -13,6 +14,19 @@ from typing import Any, Dict, List, Optional, Sequence
 from kaggle_agent.l1_persistence.audit import AuditLogger
 from kaggle_agent.l1_persistence.store import MemoryStore
 from kaggle_agent.l2_adapter.dataset import profile_csv
+from kaggle_agent.l3_strategy.factory import build_task_factory_spec
+from kaggle_agent.l3_strategy.mcgs import (
+    MCGSNode,
+    is_globally_stagnant,
+    piecewise_decay_c,
+    select_top_k_diverse,
+    should_trigger_branch_fusion,
+)
+from kaggle_agent.l3_strategy.pes import (
+    adaptive_temperature,
+    boltzmann_probabilities,
+    code_diversity,
+)
 from kaggle_agent.l3_strategy.router import SPECIALIST_REGISTRY
 from kaggle_agent.l4_model.config import (
     AgentConfig,
@@ -235,6 +249,34 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sr.add_argument("--tokens-used", type=int, required=True)
 
     sub.add_parser("portfolio", help="Show full 10-specialist portfolio, weights, ideas, and gates.")
+
+    # Lifted specialist engines (MLEvolve MCGS, LoongFlow PES, MLExpert/AutoKaggle/MLE-STAR/AutoMLGen)
+    p_factory = sub.add_parser("factory", help="Generate MLExpert task spec + AutoKaggle 6-phase plan + MLE-STAR queries + AutoMLGen priors.")
+    p_factory.add_argument("--competition", required=True)
+    p_factory.add_argument("--modality", choices=[m.value.lower() for m in TaskModality], required=True)
+    p_factory.add_argument("--metric", required=True)
+    p_factory.add_argument("--direction", choices=["maximize", "minimize"], default="maximize")
+    p_factory.add_argument("--data-path", default="./data/train.csv")
+    p_factory.add_argument("--target", default="target")
+    p_factory.add_argument("--submission-file", default="./submission.csv")
+
+    p_mcgs = sub.add_parser("mcgs-eval", help="Run lifted MLEvolve MCGS evaluation (Top-K diverse, decay C, fusion trigger).")
+    p_mcgs.add_argument("--nodes", required=True, help="JSON file containing list of MCGS nodes.")
+    p_mcgs.add_argument("--k", type=int, default=4)
+    p_mcgs.add_argument("--max-per-branch", type=int, default=1)
+    p_mcgs.add_argument("--step", type=int, default=10)
+    p_mcgs.add_argument("--elapsed-ratio", type=float, default=0.5)
+    p_mcgs.add_argument("--fusion-count", type=int, default=0)
+    p_mcgs.add_argument("--direction", choices=["maximize", "minimize"], default="maximize")
+
+    p_pes = sub.add_parser("pes-select", help="Run lifted LoongFlow PES Boltzmann selection with adaptive temperature.")
+    p_pes.add_argument("--candidates", required=True, help="JSON file with candidates (score, code).")
+    p_pes.add_argument("--temp", type=float, default=1.0)
+
+    p_sync = sub.add_parser("sync-specialists", help="Shallow-clone all 10 upstream specialist repos into a local directory.")
+    p_sync.add_argument("--dest", default=".kaggle-agent/specialists")
+    p_sync.add_argument("--only", help="Optional single specialist ID to clone.")
+    p_sync.add_argument("--dry-run", action="store_true")
     return parser
 
 
@@ -245,6 +287,120 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         cfg = load_config(args.config)
         audit = AuditLogger(cfg.audit_path)
+
+        if args.command == "factory":
+            spec = build_task_factory_spec(
+                competition=args.competition,
+                modality=TaskModality(args.modality.upper()),
+                metric=args.metric,
+                direction=args.direction,
+                data_path=args.data_path,
+                target_column=args.target,
+                submission_file=args.submission_file,
+            )
+            _emit_json(spec)
+            return int(ExitCode.OK)
+
+        if args.command == "mcgs-eval":
+            raw_nodes = json.loads(Path(args.nodes).read_text(encoding="utf-8"))
+            nodes = [
+                MCGSNode(
+                    node_id=str(n["node_id"]),
+                    branch_id=int(n["branch_id"]),
+                    stage=str(n.get("stage", "improve")),
+                    metric=float(n["metric"]) if n.get("metric") is not None else None,
+                    visits=int(n.get("visits", 0)),
+                    total_reward=float(n.get("total_reward", 0.0)),
+                    alpha=int(n.get("alpha", 1)),
+                    beta=int(n.get("beta", 1)),
+                    is_buggy=bool(n.get("is_buggy", False)),
+                    code_summary=str(n.get("code_summary", "")),
+                )
+                for n in raw_nodes
+            ]
+            maximize = args.direction == "maximize"
+            top_k = select_top_k_diverse(
+                nodes, k=args.k, max_from_same_branch=args.max_per_branch, maximize=maximize
+            )
+            c_val = piecewise_decay_c(args.step)
+            stagnant = is_globally_stagnant(nodes, maximize=maximize)
+            fuse = should_trigger_branch_fusion(
+                nodes,
+                elapsed_ratio=args.elapsed_ratio,
+                fusion_count=args.fusion_count,
+                maximize=maximize,
+            )
+            _emit_json(
+                {
+                    "explorationC": round(c_val, 4),
+                    "globalStagnant": stagnant,
+                    "triggerBranchFusion": fuse,
+                    "topK": [
+                        {
+                            "nodeId": n.node_id,
+                            "branchId": n.branch_id,
+                            "metric": n.metric,
+                            "pMean": round(n.p_mean(), 4),
+                        }
+                        for n in top_k
+                    ],
+                }
+            )
+            return int(ExitCode.OK)
+
+        if args.command == "pes-select":
+            cands = json.loads(Path(args.candidates).read_text(encoding="utf-8"))
+            codes = [str(c.get("code", "")) for c in cands]
+            scores = [float(c["score"]) for c in cands]
+            div = code_diversity(codes)
+            temp = adaptive_temperature(args.temp, div)
+            probs = boltzmann_probabilities(scores, temperature=temp)
+            _emit_json(
+                {
+                    "diversity": div,
+                    "temperature": temp,
+                    "candidates": [
+                        {"id": str(c.get("id", i)), "score": scores[i], "probability": probs[i]}
+                        for i, c in enumerate(cands)
+                    ],
+                }
+            )
+            return int(ExitCode.OK)
+
+        if args.command == "sync-specialists":
+            dest_root = Path(args.dest)
+            selected = [s for s in SPECIALIST_REGISTRY if not args.only or s.specialist_id == args.only]
+            if not selected:
+                raise ValueError(f"Unknown specialist ID: {args.only}")
+            results: List[Dict[str, str]] = []
+            for spec in selected:
+                target_dir = dest_root / spec.specialist_id
+                if args.dry_run:
+                    results.append({"id": spec.specialist_id, "status": "dry-run", "url": spec.repo_url, "path": str(target_dir)})
+                    continue
+                if target_dir.exists():
+                    results.append({"id": spec.specialist_id, "status": "exists", "path": str(target_dir)})
+                    continue
+                dest_root.mkdir(parents=True, exist_ok=True)
+                env = dict(os.environ)
+                env["GIT_TERMINAL_PROMPT"] = "0"
+                proc = subprocess.run(
+                    ["git", "clone", "--depth", "1", "--filter=blob:none", "--quiet", f"{spec.repo_url}.git", str(target_dir)],
+                    capture_output=True,
+                    text=True,
+                    timeout=180,
+                    env=env,
+                    check=False,
+                )
+                results.append(
+                    {
+                        "id": spec.specialist_id,
+                        "status": "cloned" if proc.returncode == 0 else "failed",
+                        "path": str(target_dir),
+                    }
+                )
+            _emit_json({"destination": str(dest_root), "results": results})
+            return int(ExitCode.OK)
 
         if args.command == "profile":
             profile = profile_csv(args.csv, target_column=args.target, max_rows=args.max_rows)

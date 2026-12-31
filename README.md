@@ -54,6 +54,18 @@ kaggle-agent specialist-record --modality tabular --specialist loongflow --outco
 
 # View unified portfolio status
 kaggle-agent portfolio
+
+# Generate MLExpert task factory spec + AutoKaggle 6-phase plan + MLE-STAR queries + AutoMLGen priors
+kaggle-agent factory --competition glass-2026 --modality tabular --metric accuracy --target Type
+
+# Evaluate MLEvolve MCGS search graph (UCT, decay C, branch-diverse Top-K, fusion trigger)
+kaggle-agent mcgs-eval --nodes nodes.json --k 4 --max-per-branch 1
+
+# Run LoongFlow PES Boltzmann parent selection with adaptive temperature
+kaggle-agent pes-select --candidates candidates.json --temp 1.0
+
+# Shallow-clone all 10 upstream specialist repos locally (respects upstream licenses)
+kaggle-agent sync-specialists --dest .kaggle-agent/specialists
 ```
 
 ## Quick Start
