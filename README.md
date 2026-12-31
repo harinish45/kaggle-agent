@@ -17,6 +17,45 @@ Built by reverse-engineering [MSNP1381/kaggle-Agent](https://github.com/MSNP1381
 | **Multi-CLI plugin** | Standalone script only | Ready-to-install `plugin/` for Claude Code, Codex, OpenCode, Gemini CLI, Antigravity |
 | **Tests & CI** | None | `unittest` suite + AST layer-boundary check + GitHub Actions CI |
 
+## Meta-Orchestrator: 10-Specialist Portfolio
+
+Rather than merging 10 incompatible codebases into a fragile monolith, `kaggle-agent` orchestrates all ten as **specialist modules** connected through shared artifacts (`data_path`, `eval_script`, `submission_file`), a shared SQLite memory store, and a learned task router:
+
+| ID | Upstream Repo | Specialty | Search / Role |
+|---|---|---|---|
+| `mlevolve` | [InternScience/MLEvolve](https://github.com/InternScience/MLEvolve) | Progressive MCGS + self-evolving multi-agent | Exploration brain (CV/NLP/Audio) |
+| `mlexpert` | [InternScience/MLExpert](https://github.com/InternScience/MLExpert) | 35B MoE long-horizon MLE | Kaggle-MLE Factory & Lite tasks |
+| `comind` | [comind-ml/CoMind](https://github.com/comind-ml/CoMind) | Live notebook & discussion mining | Idea Pool / Report Pool |
+| `kapso` | [Leeroo-AI/kapso](https://github.com/Leeroo-AI/kapso) | Model-agnostic campaign engine | Experience bank & CLI harness |
+| `loongflow` | [baidu-baige/LoongFlow](https://github.com/baidu-baige/LoongFlow) | Plan-Execute-Summary (PES) | Escapes local optima |
+| `aibuildai` | [aibuildai/AI-Build-AI](https://github.com/aibuildai/AI-Build-AI) | Autonomous manager-agent orchestration | Full-pipeline decomposition |
+| `mle_star` | [google/adk-samples](https://github.com/google/adk-samples) | Web-search + targeted code refinement | Fast cold-start module |
+| `autokaggle` | [multimodal-art-projection/AutoKaggle](https://github.com/multimodal-art-projection/AutoKaggle) | 5 cooperating agents for tabular data | 6-phase tabular pipeline |
+| `researchforge` | [forger-labs-hq/researchforge](https://github.com/forger-labs-hq/researchforge) | Human-in-the-loop autoresearch | Keep-or-revert & submission gate |
+| `automlgen` | [Alpha-Innovator/InternAgent](https://github.com/Alpha-Innovator/InternAgent) | Foundational MCGS + domain KB | Prior-guidance layer |
+
+```bash
+# List all 10 specialists (with licenses & compute notes)
+kaggle-agent specialists
+
+# Route a competition (rule priors + learned router weights)
+kaggle-agent route --competition glass-2026 --modality tabular --live
+
+# Save & retrieve community ideas (CoMind Idea Pool)
+kaggle-agent idea-add --competition glass-2026 --source notebook --title "Oxide ratios" --summary "SiO2/Al2O3 boosted CV" --score-hint 0.84
+kaggle-agent ideas --query "oxide ratio" --competition glass-2026
+
+# Run ResearchForge keep-or-revert + human-in-the-loop submission gate
+kaggle-agent gate --competition glass-2026 --specialist mlevolve --metric-before 0.80 --metric-after 0.85
+kaggle-agent approve --gate-id <gt_id> --decision approved
+
+# Update learned router weights after each specialist finishes
+kaggle-agent specialist-record --modality tabular --specialist loongflow --outcome improved --tokens-used 2000
+
+# View unified portfolio status
+kaggle-agent portfolio
+```
+
 ## Quick Start
 
 ```bash

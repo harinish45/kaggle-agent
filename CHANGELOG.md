@@ -3,6 +3,15 @@
 All notable changes to this project will be documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.2.0] - 2026-12-31
+
+### Added
+- 10-specialist Meta-Orchestrator registry (`mlevolve`, `mlexpert`, `comind`, `kapso`, `loongflow`, `aibuildai`, `mle_star`, `autokaggle`, `researchforge`, `automlgen`) with shared artifact contracts, license notes, and compute tiers.
+- Learned task router (`route`, `specialist-record`) combining modality/flag priors with EMA-updated `router_weights`.
+- CoMind-inspired Idea Pool / Report Pool (`idea-add`, `ideas`) backed by SQLite WAL and offline BM25 search.
+- ResearchForge keep-or-revert experiment gate and human-in-the-loop submission approval gate (`gate`, `approve`) enforcing daily Kaggle submission quota caps.
+- Unified portfolio overview command (`portfolio`) and tests (`tests/test_orchestrator.py`).
+
 ## [0.1.0] - 2026-12-31
 
 ### Added

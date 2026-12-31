@@ -52,6 +52,17 @@ Use `kaggle-agent` on every Kaggle or tabular ML competition task so the agent *
    kaggle-agent evolve
    kaggle-agent lessons
    ```
+8. **Route across the 10-specialist portfolio & protect submission quota:**
+   ```bash
+   kaggle-agent specialists
+   kaggle-agent route --competition <slug> --modality <tabular|cv|nlp|audio|time_series|multimodal|lite|cold_start> [--live] [--cold-start] [--lite]
+   kaggle-agent idea-add --competition <slug> --source notebook --title "<title>" --summary "<insight>"
+   kaggle-agent ideas --query "<topic>" --competition <slug>
+   kaggle-agent gate --competition <slug> --specialist <id> --metric-before <float> --metric-after <float>
+   kaggle-agent approve --gate-id <gt_id> --decision <approved|rejected>
+   kaggle-agent specialist-record --modality <...> --specialist <id> --outcome <improved|succeeded|regressed|failed> --tokens-used <int>
+   kaggle-agent portfolio
+   ```
 
 ## Operating Rules
 

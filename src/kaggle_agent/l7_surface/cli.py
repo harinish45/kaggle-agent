@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional, Sequence
 from kaggle_agent.l1_persistence.audit import AuditLogger
 from kaggle_agent.l1_persistence.store import MemoryStore
 from kaggle_agent.l2_adapter.dataset import profile_csv
+from kaggle_agent.l3_strategy.router import SPECIALIST_REGISTRY
 from kaggle_agent.l4_model.config import (
     AgentConfig,
     EvolutionConfig,
@@ -22,6 +23,8 @@ from kaggle_agent.l4_model.config import (
 from kaggle_agent.l4_model.errors import ExitCode
 from kaggle_agent.l4_model.memory import MetricDirection, Outcome
 from kaggle_agent.l4_model.messages import ContextMessage, GuardDecision, Priority
+from kaggle_agent.l4_model.specialists import ApprovalStatus, TaskModality
+from kaggle_agent.l6_guard.orchestrator import MetaOrchestrator
 from kaggle_agent.l6_guard.preflight import PreflightGuard
 from kaggle_agent.l6_guard.self_improve import SelfImprovementEngine
 
@@ -182,6 +185,56 @@ def _build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("evolve", help="Show strategy promotion/demotion report.")
     sub.add_parser("status", help="Show local memory store summary.")
+
+    # Meta-Orchestrator (10-specialist portfolio)
+    sub.add_parser("specialists", help="List all 10 specialist agent modules and licenses.")
+
+    p_route = sub.add_parser("route", help="Route a competition to optimal specialist(s).")
+    p_route.add_argument("--competition", required=True)
+    p_route.add_argument(
+        "--modality",
+        choices=[m.value.lower() for m in TaskModality],
+        required=True,
+    )
+    p_route.add_argument("--live", action="store_true", help="Activate CoMind community pool.")
+    p_route.add_argument("--cold-start", action="store_true", help="Activate MLE-STAR cold start.")
+    p_route.add_argument("--lite", action="store_true", help="Activate MLExpert Lite priority.")
+    p_route.add_argument("--data-path", default="./data/train.csv")
+    p_route.add_argument("--eval-script", default="./eval.py")
+    p_route.add_argument("--submission-file", default="./submission.csv")
+
+    p_idea_add = sub.add_parser("idea-add", help="Add an insight to the CoMind Idea Pool.")
+    p_idea_add.add_argument("--competition", required=True)
+    p_idea_add.add_argument("--source", choices=["notebook", "discussion", "paper", "experiment"], default="notebook")
+    p_idea_add.add_argument("--title", required=True)
+    p_idea_add.add_argument("--summary", required=True)
+    p_idea_add.add_argument("--score-hint", type=float)
+
+    p_ideas = sub.add_parser("ideas", help="Search the CoMind Idea Pool offline via BM25.")
+    p_ideas.add_argument("--query", default="")
+    p_ideas.add_argument("--competition")
+
+    p_gate = sub.add_parser("gate", help="Run ResearchForge keep-or-revert gate.")
+    p_gate.add_argument("--competition", required=True)
+    p_gate.add_argument("--specialist", required=True)
+    p_gate.add_argument("--metric-before", type=float, required=True)
+    p_gate.add_argument("--metric-after", type=float, required=True)
+    p_gate.add_argument("--direction", choices=["maximize", "minimize"], default="maximize")
+    p_gate.add_argument("--min-delta", type=float, default=0.0)
+    p_gate.add_argument("--leakage", action="store_true")
+    p_gate.add_argument("--submission-file", default="./submission.csv")
+
+    p_approve = sub.add_parser("approve", help="Human-in-the-loop submission approval gate.")
+    p_approve.add_argument("--gate-id", required=True)
+    p_approve.add_argument("--decision", choices=["approved", "rejected"], required=True)
+
+    p_sr = sub.add_parser("specialist-record", help="Update learned router weights from a specialist run.")
+    p_sr.add_argument("--modality", choices=[m.value.lower() for m in TaskModality], required=True)
+    p_sr.add_argument("--specialist", required=True)
+    p_sr.add_argument("--outcome", choices=["improved", "succeeded", "regressed", "failed"], required=True)
+    p_sr.add_argument("--tokens-used", type=int, required=True)
+
+    sub.add_parser("portfolio", help="Show full 10-specialist portfolio, weights, ideas, and gates.")
     return parser
 
 
@@ -215,6 +268,77 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         with MemoryStore(cfg.db_path) as store:
             engine = SelfImprovementEngine(cfg, store, audit=audit)
+            orchestrator = MetaOrchestrator(cfg, store, audit=audit)
+
+            if args.command == "specialists":
+                _emit_json({"count": len(SPECIALIST_REGISTRY), "specialists": [s.to_dict() for s in SPECIALIST_REGISTRY]})
+                return int(ExitCode.OK)
+
+            if args.command == "route":
+                decision = orchestrator.route(
+                    competition=args.competition,
+                    modality=TaskModality(args.modality.upper()),
+                    is_live=args.live,
+                    is_cold_start=args.cold_start,
+                    is_lite=args.lite,
+                    data_path=args.data_path,
+                    eval_script=args.eval_script,
+                    submission_file=args.submission_file,
+                )
+                _emit_json(decision.to_dict())
+                return int(ExitCode.OK)
+
+            if args.command == "idea-add":
+                entry = orchestrator.add_idea(
+                    competition=args.competition,
+                    source_type=args.source,
+                    title=args.title,
+                    summary=args.summary,
+                    score_hint=args.score_hint,
+                )
+                _emit_json(entry.to_dict())
+                return int(ExitCode.OK)
+
+            if args.command == "ideas":
+                ideas = orchestrator.search_ideas(query=args.query, competition=args.competition)
+                _emit_json({"ideas": [i.to_dict() for i in ideas]})
+                return int(ExitCode.OK)
+
+            if args.command == "gate":
+                rec = orchestrator.propose_gate(
+                    competition=args.competition,
+                    specialist_id=args.specialist,
+                    metric_before=args.metric_before,
+                    metric_after=args.metric_after,
+                    direction=MetricDirection(args.direction.upper()),
+                    min_delta=args.min_delta,
+                    leakage_detected=args.leakage,
+                    submission_file=args.submission_file,
+                )
+                _emit_json(rec.to_dict())
+                return int(ExitCode.OK)
+
+            if args.command == "approve":
+                rec = orchestrator.approve_submission(
+                    gate_id=args.gate_id,
+                    decision=ApprovalStatus(args.decision.upper()),
+                )
+                _emit_json(rec.to_dict())
+                return int(ExitCode.OK)
+
+            if args.command == "specialist-record":
+                rw = orchestrator.record_specialist_result(
+                    modality=TaskModality(args.modality.upper()),
+                    specialist_id=args.specialist,
+                    outcome=Outcome(args.outcome.upper()),
+                    tokens_used=args.tokens_used,
+                )
+                _emit_json(rw.to_dict())
+                return int(ExitCode.OK)
+
+            if args.command == "portfolio":
+                _emit_json(orchestrator.portfolio_report())
+                return int(ExitCode.OK)
 
             if args.command == "init":
                 _emit_json(
