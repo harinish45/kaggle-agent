@@ -1,10 +1,11 @@
-"""SQLite WAL self-improving memory store (zero MongoDB/Chroma/Docker required)."""
+"""SQLite WAL self-improving memory store with schema migrations, FTS5, and atomic transactions."""
 
 from __future__ import annotations
 
 import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
-from typing import List, Optional
+from typing import Iterator, List, Optional
 
 from kaggle_agent.l4_model.memory import (
     Episode,
@@ -24,18 +25,22 @@ from kaggle_agent.l4_model.specialists import (
     TaskModality,
 )
 
+SCHEMA_VERSION = 2
+
 
 class MemoryStore:
-    """Durable local SQLite store for episodes, learned lessons, and strategy stats."""
+    """Durable local SQLite store with WAL, busy_timeout, migrations, and atomic writes."""
 
     def __init__(self, db_path: str | Path) -> None:
         self._db_path = Path(db_path)
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(self._db_path))
+        self._conn = sqlite3.connect(str(self._db_path), timeout=10.0)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA busy_timeout=5000")
         self._conn.execute("PRAGMA foreign_keys=ON")
-        self._init_schema()
+        self._has_fts5 = False
+        self._init_and_migrate()
 
     def close(self) -> None:
         self._conn.close()
@@ -46,7 +51,19 @@ class MemoryStore:
     def __exit__(self, exc_type, exc, tb) -> None:
         self.close()
 
-    def _init_schema(self) -> None:
+    @contextmanager
+    def atomic(self) -> Iterator[None]:
+        """Run a multi-statement read-modify-write block inside BEGIN IMMEDIATE."""
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
+
+    def _init_and_migrate(self) -> None:
+        version = int(self._conn.execute("PRAGMA user_version").fetchone()[0])
         self._conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS episodes (
@@ -61,11 +78,13 @@ class MemoryStore:
                 metric_direction TEXT NOT NULL,
                 metric_before REAL,
                 metric_after REAL,
+                metric_std REAL,
                 tokens_used INTEGER NOT NULL CHECK (tokens_used >= 0),
                 iterations_to_pass INTEGER NOT NULL CHECK (iterations_to_pass >= 1),
                 outcome TEXT NOT NULL,
                 error_category TEXT NOT NULL,
                 error_message TEXT NOT NULL,
+                idempotency_key TEXT UNIQUE,
                 created_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_episodes_task_type ON episodes (task_type, created_at DESC);
@@ -124,7 +143,10 @@ class MemoryStore:
                 approval_status TEXT NOT NULL,
                 submission_file TEXT NOT NULL,
                 reason TEXT NOT NULL,
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                approved_at TEXT,
+                approved_by TEXT,
+                challenge_code TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_gates_comp ON experiment_gates (competition, created_at DESC);
 
@@ -137,19 +159,112 @@ class MemoryStore:
                 updated_at TEXT NOT NULL,
                 PRIMARY KEY (modality, specialist_id)
             );
+
+            CREATE TABLE IF NOT EXISTS session_usage (
+                tenant_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                used_tokens INTEGER NOT NULL CHECK (used_tokens >= 0),
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (tenant_id, session_id)
+            );
             """
         )
+        if version < 2:
+            self._ensure_column("episodes", "metric_std", "REAL")
+            self._ensure_column("episodes", "idempotency_key", "TEXT")
+            self._ensure_column("experiment_gates", "approved_at", "TEXT")
+            self._ensure_column("experiment_gates", "approved_by", "TEXT")
+            self._ensure_column("experiment_gates", "challenge_code", "TEXT")
+            self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         self._conn.commit()
+        self._init_fts5()
 
-    def save_episode(self, episode: Episode) -> None:
+    def _ensure_column(self, table: str, column: str, col_type: str) -> None:
+        cols = {row["name"] for row in self._conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        if column not in cols:
+            self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_type}")
+
+    def _init_fts5(self) -> None:
+        try:
+            self._conn.executescript(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS episodes_fts USING fts5(
+                    episode_id UNINDEXED,
+                    search_text
+                );
+                CREATE VIRTUAL TABLE IF NOT EXISTS lessons_fts USING fts5(
+                    lesson_id UNINDEXED,
+                    search_text
+                );
+                """
+            )
+            self._conn.commit()
+            self._has_fts5 = True
+        except sqlite3.OperationalError:
+            self._has_fts5 = False
+
+    def count_episodes(self) -> int:
+        return int(self._conn.execute("SELECT COUNT(*) FROM episodes").fetchone()[0])
+
+    def count_lessons(self) -> int:
+        return int(self._conn.execute("SELECT COUNT(*) FROM lessons").fetchone()[0])
+
+    def count_ideas(self) -> int:
+        return int(self._conn.execute("SELECT COUNT(*) FROM idea_pool").fetchone()[0])
+
+    def count_gates(self) -> int:
+        return int(self._conn.execute("SELECT COUNT(*) FROM experiment_gates").fetchone()[0])
+
+    def get_session_used(self, tenant_id: str, session_id: str) -> int:
+        row = self._conn.execute(
+            "SELECT used_tokens FROM session_usage WHERE tenant_id = ? AND session_id = ?",
+            (tenant_id or "default", session_id or "default"),
+        ).fetchone()
+        return int(row["used_tokens"]) if row else 0
+
+    def add_session_used(self, tenant_id: str, session_id: str, tokens: int, now_iso: str) -> int:
+        if tokens < 0:
+            raise ValueError("tokens cannot be negative")
+        t_id = tenant_id or "default"
+        s_id = session_id or "default"
+        with self.atomic():
+            self._conn.execute(
+                """
+                INSERT INTO session_usage (tenant_id, session_id, used_tokens, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(tenant_id, session_id) DO UPDATE SET
+                    used_tokens = used_tokens + excluded.used_tokens,
+                    updated_at = excluded.updated_at
+                """,
+                (t_id, s_id, tokens, now_iso),
+            )
+            row = self._conn.execute(
+                "SELECT used_tokens FROM session_usage WHERE tenant_id = ? AND session_id = ?",
+                (t_id, s_id),
+            ).fetchone()
+            return int(row["used_tokens"])
+
+    def get_episode_by_idempotency_key(self, key: str) -> Optional[Episode]:
+        row = self._conn.execute(
+            "SELECT * FROM episodes WHERE idempotency_key = ?", (key,)
+        ).fetchone()
+        return self._row_to_episode(row) if row else None
+
+    def save_episode(
+        self,
+        episode: Episode,
+        idempotency_key: Optional[str] = None,
+        metric_std: Optional[float] = None,
+        commit: bool = True,
+    ) -> None:
         self._conn.execute(
             """
             INSERT INTO episodes (
                 episode_id, competition, task_type, strategy_name, task_description,
                 code_summary, code_hash, metric_name, metric_direction, metric_before,
-                metric_after, tokens_used, iterations_to_pass, outcome, error_category,
-                error_message, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                metric_after, metric_std, tokens_used, iterations_to_pass, outcome,
+                error_category, error_message, idempotency_key, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 episode.episode_id,
@@ -163,15 +278,45 @@ class MemoryStore:
                 episode.metric_direction.value,
                 episode.metric_before,
                 episode.metric_after,
+                metric_std,
                 episode.tokens_used,
                 episode.iterations_to_pass,
                 episode.outcome.value,
                 episode.error_category.value,
                 episode.error_message,
+                idempotency_key,
                 episode.created_at,
             ),
         )
-        self._conn.commit()
+        if self._has_fts5:
+            text = f"{episode.task_type} {episode.strategy_name} {episode.task_description} {episode.code_summary}"
+            self._conn.execute(
+                "INSERT INTO episodes_fts (episode_id, search_text) VALUES (?, ?)",
+                (episode.episode_id, text),
+            )
+        if commit:
+            self._conn.commit()
+
+    def search_episodes_fts(self, query: str, limit: int = 20) -> List[Episode]:
+        if not self._has_fts5 or not query.strip():
+            return []
+        safe_q = " OR ".join(tok for tok in query.replace('"', " ").split() if len(tok) > 1)
+        if not safe_q:
+            return []
+        try:
+            rows = self._conn.execute(
+                """
+                SELECT e.* FROM episodes_fts f
+                JOIN episodes e ON e.episode_id = f.episode_id
+                WHERE episodes_fts MATCH ?
+                ORDER BY bm25(episodes_fts)
+                LIMIT ?
+                """,
+                (safe_q, limit),
+            ).fetchall()
+            return [self._row_to_episode(r) for r in rows]
+        except sqlite3.OperationalError:
+            return []
 
     def list_episodes(self, task_type: Optional[str] = None, limit: int = 200) -> List[Episode]:
         if task_type:
@@ -184,28 +329,29 @@ class MemoryStore:
                 "SELECT * FROM episodes ORDER BY created_at DESC LIMIT ?",
                 (limit,),
             ).fetchall()
-        return [
-            Episode(
-                episode_id=r["episode_id"],
-                competition=r["competition"],
-                task_type=r["task_type"],
-                strategy_name=r["strategy_name"],
-                task_description=r["task_description"],
-                code_summary=r["code_summary"],
-                code_hash=r["code_hash"],
-                metric_name=r["metric_name"],
-                metric_direction=MetricDirection(r["metric_direction"]),
-                metric_before=r["metric_before"],
-                metric_after=r["metric_after"],
-                tokens_used=r["tokens_used"],
-                iterations_to_pass=r["iterations_to_pass"],
-                outcome=Outcome(r["outcome"]),
-                error_category=ErrorCategory(r["error_category"]),
-                error_message=r["error_message"],
-                created_at=r["created_at"],
-            )
-            for r in rows
-        ]
+        return [self._row_to_episode(r) for r in rows]
+
+    @staticmethod
+    def _row_to_episode(r: sqlite3.Row) -> Episode:
+        return Episode(
+            episode_id=r["episode_id"],
+            competition=r["competition"],
+            task_type=r["task_type"],
+            strategy_name=r["strategy_name"],
+            task_description=r["task_description"],
+            code_summary=r["code_summary"],
+            code_hash=r["code_hash"],
+            metric_name=r["metric_name"],
+            metric_direction=MetricDirection(r["metric_direction"]),
+            metric_before=r["metric_before"],
+            metric_after=r["metric_after"],
+            tokens_used=r["tokens_used"],
+            iterations_to_pass=r["iterations_to_pass"],
+            outcome=Outcome(r["outcome"]),
+            error_category=ErrorCategory(r["error_category"]),
+            error_message=r["error_message"],
+            created_at=r["created_at"],
+        )
 
     def get_strategy_stats(self, task_type: str, strategy_name: str) -> Optional[StrategyStats]:
         row = self._conn.execute(
@@ -228,7 +374,7 @@ class MemoryStore:
             updated_at=row["updated_at"],
         )
 
-    def upsert_strategy_stats(self, stats: StrategyStats) -> None:
+    def upsert_strategy_stats(self, stats: StrategyStats, commit: bool = True) -> None:
         self._conn.execute(
             """
             INSERT INTO strategy_stats (
@@ -260,7 +406,8 @@ class MemoryStore:
                 stats.updated_at,
             ),
         )
-        self._conn.commit()
+        if commit:
+            self._conn.commit()
 
     def list_strategy_stats(self, task_type: Optional[str] = None) -> List[StrategyStats]:
         if task_type:
@@ -293,11 +440,9 @@ class MemoryStore:
         row = self._conn.execute(
             "SELECT * FROM lessons WHERE lesson_id = ?", (lesson_id,)
         ).fetchone()
-        if row is None:
-            return None
-        return self._row_to_lesson(row)
+        return self._row_to_lesson(row) if row else None
 
-    def upsert_lesson(self, lesson: Lesson) -> None:
+    def upsert_lesson(self, lesson: Lesson, commit: bool = True) -> None:
         self._conn.execute(
             """
             INSERT INTO lessons (
@@ -329,9 +474,17 @@ class MemoryStore:
                 lesson.updated_at,
             ),
         )
-        self._conn.commit()
+        if self._has_fts5:
+            self._conn.execute("DELETE FROM lessons_fts WHERE lesson_id = ?", (lesson.lesson_id,))
+            text = f"{lesson.task_type} {lesson.strategy_name} {lesson.error_category.value} {lesson.rule_text}"
+            self._conn.execute(
+                "INSERT INTO lessons_fts (lesson_id, search_text) VALUES (?, ?)",
+                (lesson.lesson_id, text),
+            )
+        if commit:
+            self._conn.commit()
 
-    def list_lessons(self, task_type: Optional[str] = None, limit: int = 100) -> List[Lesson]:
+    def list_lessons(self, task_type: Optional[str] = None, limit: int = 200) -> List[Lesson]:
         if task_type:
             rows = self._conn.execute(
                 "SELECT * FROM lessons WHERE task_type = ? ORDER BY confidence DESC, evidence_count DESC LIMIT ?",
@@ -406,13 +559,14 @@ class MemoryStore:
             for r in rows
         ]
 
-    def save_gate_record(self, rec: ExperimentGateRecord) -> None:
+    def save_gate_record(self, rec: ExperimentGateRecord, challenge_code: Optional[str] = None) -> None:
         self._conn.execute(
             """
             INSERT INTO experiment_gates (
                 gate_id, competition, specialist_id, metric_before, metric_after,
-                metric_gain, verdict, approval_status, submission_file, reason, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                metric_gain, verdict, approval_status, submission_file, reason,
+                created_at, challenge_code
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 rec.gate_id,
@@ -426,6 +580,7 @@ class MemoryStore:
                 rec.submission_file,
                 rec.reason,
                 rec.created_at,
+                challenge_code,
             ),
         )
         self._conn.commit()
@@ -434,16 +589,32 @@ class MemoryStore:
         row = self._conn.execute(
             "SELECT * FROM experiment_gates WHERE gate_id = ?", (gate_id,)
         ).fetchone()
-        if row is None:
-            return None
-        return self._row_to_gate(row)
+        return self._row_to_gate(row) if row else None
 
-    def set_gate_approval(self, gate_id: str, status: ApprovalStatus) -> Optional[ExperimentGateRecord]:
+    def get_gate_challenge(self, gate_id: str) -> Optional[str]:
+        row = self._conn.execute(
+            "SELECT challenge_code FROM experiment_gates WHERE gate_id = ?", (gate_id,)
+        ).fetchone()
+        return str(row["challenge_code"]) if row and row["challenge_code"] else None
+
+    def set_gate_approval(
+        self,
+        gate_id: str,
+        status: ApprovalStatus,
+        approved_at: Optional[str] = None,
+        approved_by: Optional[str] = None,
+        commit: bool = True,
+    ) -> Optional[ExperimentGateRecord]:
         self._conn.execute(
-            "UPDATE experiment_gates SET approval_status = ? WHERE gate_id = ?",
-            (status.value, gate_id),
+            """
+            UPDATE experiment_gates
+            SET approval_status = ?, approved_at = ?, approved_by = ?
+            WHERE gate_id = ?
+            """,
+            (status.value, approved_at, approved_by, gate_id),
         )
-        self._conn.commit()
+        if commit:
+            self._conn.commit()
         return self.get_gate_record(gate_id)
 
     def list_gate_records(self, competition: Optional[str] = None, limit: int = 100) -> List[ExperimentGateRecord]:
@@ -461,7 +632,12 @@ class MemoryStore:
 
     def count_approved_today(self, competition: str, day_prefix: str) -> int:
         row = self._conn.execute(
-            "SELECT COUNT(*) AS cnt FROM experiment_gates WHERE competition = ? AND approval_status = ? AND created_at LIKE ?",
+            """
+            SELECT COUNT(*) AS cnt FROM experiment_gates
+            WHERE competition = ?
+              AND approval_status = ?
+              AND COALESCE(approved_at, created_at) LIKE ?
+            """,
             (competition, ApprovalStatus.APPROVED.value, f"{day_prefix}%"),
         ).fetchone()
         return int(row["cnt"]) if row else 0
@@ -498,7 +674,7 @@ class MemoryStore:
             updated_at=row["updated_at"],
         )
 
-    def upsert_router_weight(self, rw: RouterWeight) -> None:
+    def upsert_router_weight(self, rw: RouterWeight, commit: bool = True) -> None:
         self._conn.execute(
             """
             INSERT INTO router_weights (modality, specialist_id, weight, runs, wins, updated_at)
@@ -511,7 +687,8 @@ class MemoryStore:
             """,
             (rw.modality.value, rw.specialist_id, rw.weight, rw.runs, rw.wins, rw.updated_at),
         )
-        self._conn.commit()
+        if commit:
+            self._conn.commit()
 
     def list_router_weights(self, modality: Optional[TaskModality] = None) -> List[RouterWeight]:
         if modality:

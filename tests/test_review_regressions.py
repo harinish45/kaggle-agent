@@ -1,0 +1,181 @@
+"""Regression tests covering every P0/P1 finding from the v0.4.0 technical review."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+from kaggle_agent.l1_persistence.audit import AuditLogger
+from kaggle_agent.l1_persistence.store import MemoryStore
+from kaggle_agent.l2_adapter.clock import FixedClock
+from kaggle_agent.l2_adapter.dataset import profile_csv, validate_submission
+from kaggle_agent.l2_adapter.tokenizer import ConservativeEstimator
+from kaggle_agent.l3_strategy.apex import route_apex
+from kaggle_agent.l3_strategy.reflection import categorize_error
+from kaggle_agent.l3_strategy.retrieval import rank_bm25
+from kaggle_agent.l4_model.config import AgentConfig, EvolutionConfig
+from kaggle_agent.l4_model.memory import Episode, ErrorCategory, MetricDirection, Outcome, StrategyStatus
+from kaggle_agent.l4_model.specialists import ApprovalStatus
+from kaggle_agent.l5_policy.evolution import compute_episode_efficiency, update_strategy_stats
+from kaggle_agent.l6_guard.orchestrator import MetaOrchestrator
+from kaggle_agent.l6_guard.self_improve import SelfImprovementEngine
+from kaggle_agent.l7_surface.cli import main
+
+
+class TestReviewRegressions(unittest.TestCase):
+    def test_b4_b5_deep_redaction_and_hmac_verify(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "audit.jsonl"
+            logger = AuditLogger(p, clock=FixedClock())
+            rec = logger.emit(
+                "test_event",
+                "s1",
+                {
+                    "config": {"api_key": "SUPERSECRET"},
+                    "auth_token": "tok123",
+                    "note": "leaked sk-1234567890abcdef token",
+                },
+            )
+            raw = json.dumps(rec)
+            self.assertNotIn("SUPERSECRET", raw)
+            self.assertNotIn("tok123", raw)
+            self.assertNotIn("sk-1234567890abcdef", raw)
+            self.assertTrue(logger.verify_chain()["valid"])
+
+            # Tamper with file and verify detection
+            p.write_text(p.read_text(encoding="utf-8").replace("test_event", "tampered"), encoding="utf-8")
+            self.assertFalse(logger.verify_chain()["valid"])
+
+    def test_b1_persistent_session_ledger_across_cli_calls(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {
+                "KAGGLE_AGENT_DB_PATH": str(Path(tmp) / "mem.sqlite3"),
+                "KAGGLE_AGENT_AUDIT_PATH": str(Path(tmp) / "audit.jsonl"),
+                "KAGGLE_AGENT_SESSION_LIMIT": "2000",
+            }
+            ctx = Path(tmp) / "ctx.json"
+            ctx.write_text(
+                json.dumps({"messages": [{"id": "m1", "role": "user", "content": "hello world " * 40}]}),
+                encoding="utf-8",
+            )
+            b1 = io.StringIO()
+            with patch.dict(os.environ, env, clear=False), redirect_stdout(b1):
+                self.assertEqual(main(["check", "--input", str(ctx), "--session-id", "ses1"]), 0)
+            rem1 = json.loads(b1.getvalue())["budget"]["sessionRemaining"]
+
+            b2 = io.StringIO()
+            with patch.dict(os.environ, env, clear=False), redirect_stdout(b2):
+                self.assertEqual(main(["check", "--input", str(ctx), "--session-id", "ses1"]), 0)
+            rem2 = json.loads(b2.getvalue())["budget"]["sessionRemaining"]
+            self.assertLess(rem2, rem1)
+
+    def test_b2_approval_quota_uses_approved_at_and_is_terminal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "mem.sqlite3"
+            cfg = AgentConfig(db_path=str(db))
+            with MemoryStore(db) as store:
+                # Gate created yesterday, approved today
+                o_yest = MetaOrchestrator(cfg, store, clock=FixedClock("2026-12-30T12:00:00Z"), daily_submission_limit=1)
+                g1 = o_yest.propose_gate(competition="c", specialist_id="mlevolve", metric_before=0.7, metric_after=0.8)
+
+                o_today = MetaOrchestrator(cfg, store, clock=FixedClock("2026-12-31T12:00:00Z"), daily_submission_limit=1)
+                g2 = o_today.propose_gate(competition="c", specialist_id="loongflow", metric_before=0.8, metric_after=0.85)
+                o_today.approve_submission(g1.gate_id, ApprovalStatus.APPROVED, confirm_code=store.get_gate_challenge(g1.gate_id))
+                # Cannot flip terminal gate
+                with self.assertRaises(ValueError):
+                    o_today.approve_submission(g1.gate_id, ApprovalStatus.REJECTED)
+                # Second approval on same day blocked by quota=1
+                with self.assertRaises(ValueError):
+                    o_today.approve_submission(g2.gate_id, ApprovalStatus.APPROVED, confirm_code=store.get_gate_challenge(g2.gate_id))
+
+    def test_b8_b9_csv_profiler_and_submission_validator(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_p = Path(tmp) / "big.csv"
+            big_text = "x" * 200_000
+            lines = ["id,text,target"] + [f"{i},ok,{i % 60}" for i in range(100)] + [f"999,{big_text},1"]
+            csv_p.write_text("\n".join(lines), encoding="utf-8")
+            prof = profile_csv(csv_p, target_column="target", max_rows=101, max_target_buckets=50)
+            self.assertEqual(sum(prof.target_distribution.values()), 101)
+            self.assertIn("__other__", prof.target_distribution)
+
+            # Submission validation (C3)
+            test_p = Path(tmp) / "test.csv"
+            test_p.write_text("id,x\n1,10\n2,20\n", encoding="utf-8")
+            sub_ok = Path(tmp) / "sub_ok.csv"
+            sub_ok.write_text("id,target\n1,0.2\n2,0.8\n", encoding="utf-8")
+            self.assertTrue(validate_submission(sub_ok, test_p, "id", "target", prob_bounds=True)["valid"])
+
+            sub_bad = Path(tmp) / "sub_bad.csv"
+            sub_bad.write_text("id,target\n1,NaN\n2,1.5\n", encoding="utf-8")
+            res = validate_submission(sub_bad, test_p, "id", "target", prob_bounds=True)
+            self.assertFalse(res["valid"])
+            self.assertGreaterEqual(len(res["errors"]), 2)
+
+    def test_b10_b12_b13_b14_s1_s3_reflection_lessons_and_ranking(self) -> None:
+        # B10: word boundaries & exit codes
+        self.assertEqual(categorize_error("CUDA inference failed"), ErrorCategory.OTHER)
+        self.assertEqual(categorize_error("KeyError: 'features'"), ErrorCategory.MISSING_COLUMN)
+        self.assertEqual(categorize_error("", exit_code=137), ErrorCategory.MEMORY)
+        self.assertEqual(categorize_error("", exit_code=124), ErrorCategory.TIMEOUT)
+
+        # S1: expensive failure strictly worse than cheap failure
+        ep_cheap = Episode("a", "c", "t", "s", "d", "s", "h", "acc", MetricDirection.MAXIMIZE, 0.7, 0.7, 100, 1, Outcome.FAILED, ErrorCategory.OTHER, "err", "2026-01-01T00:00:00Z")
+        ep_exp = Episode("b", "c", "t", "s", "d", "s", "h", "acc", MetricDirection.MAXIMIZE, 0.7, 0.7, 50000, 1, Outcome.FAILED, ErrorCategory.OTHER, "err", "2026-01-01T00:00:00Z")
+        self.assertLess(compute_episode_efficiency(ep_exp), compute_episode_efficiency(ep_cheap))
+
+        # S3: zero-gain SUCCEEDED does not promote
+        cfg_ev = EvolutionConfig(min_promotion_runs=2)
+        ep_suc = Episode("c", "c", "t", "s", "d", "s", "h", "acc", MetricDirection.MAXIMIZE, 0.7, 0.7, 500, 1, Outcome.SUCCEEDED, ErrorCategory.NONE, "", "2026-01-01T00:00:00Z")
+        st = update_strategy_stats(update_strategy_stats(None, ep_suc, cfg_ev, "t1"), ep_suc, cfg_ev, "t2")
+        self.assertNotEqual(st.status, StrategyStatus.PROMOTED)
+
+        # B14: zero-match item cannot beat lexical match
+        items = [("match", "oxide ratio features", 0.0), ("nomatch", "unrelated text", 10.0)]
+        ranked = rank_bm25("oxide ratio", items, lambda x: x[1], limit=1, boost_fn=lambda x: x[2])
+        self.assertEqual(ranked[0][0], "match")
+
+        # B12 + B13: separate POS/NEG lessons + idempotency
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "mem.sqlite3"
+            with MemoryStore(db) as store:
+                eng = SelfImprovementEngine(AgentConfig(db_path=str(db)), store, clock=FixedClock())
+                r1 = eng.record_episode(
+                    competition="c", task_type="fe", strategy_name="ratios", task_description="d",
+                    code_summary="s", metric_name="acc", metric_direction=MetricDirection.MAXIMIZE,
+                    metric_before=0.7, metric_after=0.8, outcome=Outcome.IMPROVED, tokens_used=1000,
+                    idempotency_key="idem-1",
+                )
+                r2 = eng.record_episode(
+                    competition="c", task_type="fe", strategy_name="ratios", task_description="d",
+                    code_summary="s", metric_name="acc", metric_direction=MetricDirection.MAXIMIZE,
+                    metric_before=0.7, metric_after=0.8, outcome=Outcome.IMPROVED, tokens_used=1000,
+                    idempotency_key="idem-1",
+                )
+                self.assertTrue(r2.deduplicated)
+                self.assertEqual(r1.episode.episode_id, r2.episode.episode_id)
+                eng.record_episode(
+                    competition="c", task_type="fe", strategy_name="ratios", task_description="d",
+                    code_summary="s", metric_name="acc", metric_direction=MetricDirection.MAXIMIZE,
+                    metric_before=0.8, metric_after=0.75, outcome=Outcome.REGRESSED, tokens_used=1000,
+                )
+                self.assertEqual(store.count_lessons(), 2)
+
+    def test_r3_and_b6_class_weighted_estimator(self) -> None:
+        # R3: CV task with 5k rows on CPU should NOT force mlexpert tabular model
+        r_cv = route_apex(domain="cv", metric="auc", n_rows=5000, n_cols=10, has_gpu=False, budget_hours=6.0)
+        self.assertEqual(r_cv["primary"], "mlevolve")
+
+        # B6: digits & CJK weighted substantially higher than Latin
+        est = ConservativeEstimator()
+        self.assertGreater(est.count("1234567890" * 10), est.count("abcdefghij" * 10))
+        self.assertGreater(est.count("你好世界测试" * 5), est.count("hello world" * 2))
+
+
+if __name__ == "__main__":
+    unittest.main()

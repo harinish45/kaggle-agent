@@ -1,67 +1,187 @@
-"""Append-only, hash-chained, redacted UTC JSONL audit logger."""
+"""Append-only, file-locked, HMAC-chained, deeply redacted UTC JSONL audit logger."""
 
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
+import os
+import re
+import secrets
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Iterator, Tuple
 
 from kaggle_agent.l2_adapter.clock import Clock, SystemClock
 
 _GENESIS_HASH = "0" * 64
-_FORBIDDEN_KEYS = frozenset({"prompt", "raw_prompt", "secret", "token", "api_key", "password", "cookie"})
+_SENSITIVE_SUBSTRINGS = (
+    "secret",
+    "token",
+    "api_key",
+    "apikey",
+    "password",
+    "passwd",
+    "cookie",
+    "authorization",
+    "credential",
+    "raw_prompt",
+    "prompt",
+)
+_SECRET_VALUE_PATTERNS: Tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bsk-[A-Za-z0-9_\-]{10,}\b"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{10,}\b"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"(?i)\bbearer\s+[A-Za-z0-9\-._~+/]+=*"),
+    re.compile(r"\beyJ[A-Za-z0-9_\-]+\.eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\b"),
+)
 
 
-def _redact(details: Dict[str, Any]) -> Dict[str, Any]:
-    cleaned: Dict[str, Any] = {}
-    for key, value in details.items():
-        if key.lower() in _FORBIDDEN_KEYS:
-            cleaned[key] = "[REDACTED]"
-        else:
-            cleaned[key] = value
+def _scrub_string(value: str) -> str:
+    cleaned = value
+    for pat in _SECRET_VALUE_PATTERNS:
+        cleaned = pat.sub("[REDACTED]", cleaned)
     return cleaned
 
 
+def _redact(obj: Any) -> Any:
+    """Recursively redact sensitive keys and secret-like string values."""
+    if isinstance(obj, dict):
+        out: Dict[str, Any] = {}
+        for k, v in obj.items():
+            kl = str(k).lower()
+            if any(sub in kl for sub in _SENSITIVE_SUBSTRINGS):
+                out[k] = "[REDACTED]"
+            else:
+                out[k] = _redact(v)
+        return out
+    if isinstance(obj, list):
+        return [_redact(item) for item in obj]
+    if isinstance(obj, str):
+        return _scrub_string(obj)
+    return obj
+
+
+@contextmanager
+def _file_lock(lock_path: Path) -> Iterator[None]:
+    """Cross-platform advisory lock (msvcrt on Windows, fcntl on POSIX)."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+b") as handle:
+        if os.name == "nt":
+            import msvcrt
+
+            handle.seek(0)
+            if lock_path.stat().st_size == 0:
+                handle.write(b"0")
+                handle.flush()
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
 class AuditLogger:
-    """Writes tamper-evident hash-chained structured events with zero raw secrets/prompts."""
+    """Writes tamper-evident HMAC-SHA256 hash-chained structured events."""
 
     def __init__(self, path: str | Path, clock: Clock | None = None) -> None:
         self._path = Path(path)
+        self._lock_path = self._path.with_suffix(self._path.suffix + ".lock")
+        self._key_path = self._path.with_suffix(self._path.suffix + ".key")
         self._clock = clock or SystemClock()
-        self._prev_hash = self._read_last_hash()
 
-    def _read_last_hash(self) -> str:
-        if not self._path.is_file():
-            return _GENESIS_HASH
-        last_line = ""
-        with self._path.open("r", encoding="utf-8") as handle:
-            for line in handle:
-                if line.strip():
-                    last_line = line.strip()
-        if not last_line:
-            return _GENESIS_HASH
+    def _load_or_create_key(self) -> bytes:
+        if self._key_path.is_file():
+            return bytes.fromhex(self._key_path.read_text(encoding="utf-8").strip())
+        self._key_path.parent.mkdir(parents=True, exist_ok=True)
+        key = secrets.token_bytes(32)
+        self._key_path.write_text(key.hex(), encoding="utf-8")
         try:
-            record = json.loads(last_line)
-            return str(record.get("event_hash", _GENESIS_HASH))
-        except json.JSONDecodeError:
-            return _GENESIS_HASH
+            os.chmod(self._key_path, 0o600)
+        except OSError:
+            pass
+        return key
+
+    def _read_last_hash_unlocked(self) -> Tuple[str, bool]:
+        if not self._path.is_file():
+            return _GENESIS_HASH, False
+        size = self._path.stat().st_size
+        if size == 0:
+            return _GENESIS_HASH, False
+        read_len = min(size, 65536)
+        with self._path.open("rb") as handle:
+            handle.seek(size - read_len)
+            tail = handle.read(read_len).decode("utf-8", errors="replace")
+        lines = [ln.strip() for ln in tail.splitlines() if ln.strip()]
+        if not lines:
+            return _GENESIS_HASH, False
+        try:
+            record = json.loads(lines[-1])
+            return str(record["event_hash"]), False
+        except (json.JSONDecodeError, KeyError):
+            return _GENESIS_HASH, True
+
+    @staticmethod
+    def _compute_hmac(key: bytes, payload: Dict[str, Any]) -> str:
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hmac.new(key, canonical, hashlib.sha256).hexdigest()
 
     def emit(self, event_type: str, session_id: str, details: Dict[str, Any]) -> Dict[str, Any]:
-        """Append a redacted, hash-chained event record."""
+        """Append a deeply redacted, file-locked, HMAC-chained event record."""
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        record: Dict[str, Any] = {
-            "timestamp": self._clock.now_iso(),
-            "event_type": event_type,
-            "session_id": session_id,
-            "details": _redact(details),
-            "prev_hash": self._prev_hash,
-        }
-        canonical = json.dumps(record, sort_keys=True, separators=(",", ":"))
-        event_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-        record["event_hash"] = event_hash
-        self._prev_hash = event_hash
+        with _file_lock(self._lock_path):
+            key = self._load_or_create_key()
+            prev_hash, chain_reset = self._read_last_hash_unlocked()
+            redacted = _redact(details)
+            if chain_reset:
+                redacted = {**redacted, "chain_reset_warning": True}
+            record: Dict[str, Any] = {
+                "timestamp": self._clock.now_iso(),
+                "event_type": event_type,
+                "session_id": session_id,
+                "details": redacted,
+                "prev_hash": prev_hash,
+            }
+            record["event_hash"] = self._compute_hmac(key, record)
+            with self._path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record, sort_keys=True) + "\n")
+                handle.flush()
+            return record
 
-        with self._path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(record, sort_keys=True) + "\n")
-        return record
+    def verify_chain(self) -> Dict[str, Any]:
+        """Verify HMAC integrity and sequential prev_hash linkage across the audit log."""
+        if not self._path.is_file():
+            return {"valid": True, "events": 0, "reason": "No audit log yet."}
+        if not self._key_path.is_file():
+            return {"valid": False, "events": 0, "reason": "Missing audit HMAC key file."}
+        key = bytes.fromhex(self._key_path.read_text(encoding="utf-8").strip())
+        expected_prev = _GENESIS_HASH
+        count = 0
+        with self._path.open("r", encoding="utf-8") as handle:
+            for lineno, line in enumerate(handle, start=1):
+                raw = line.strip()
+                if not raw:
+                    continue
+                try:
+                    record = json.loads(raw)
+                except json.JSONDecodeError:
+                    return {"valid": False, "events": count, "failedLine": lineno, "reason": "Corrupt JSON line."}
+                recorded_hash = record.pop("event_hash", None)
+                if record.get("prev_hash") != expected_prev:
+                    return {"valid": False, "events": count, "failedLine": lineno, "reason": "Chain linkage broken (fork or deletion)."}
+                computed = self._compute_hmac(key, record)
+                if not isinstance(recorded_hash, str) or not hmac.compare_digest(recorded_hash, computed):
+                    return {"valid": False, "events": count, "failedLine": lineno, "reason": "HMAC mismatch (tampered record)."}
+                expected_prev = recorded_hash
+                count += 1
+        return {"valid": True, "events": count, "headHash": expected_prev}

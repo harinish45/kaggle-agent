@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kaggle-agent"
-version = "0.1.0"
+version = "0.5.0"
 description = "Self-improving, TokenGuard-enforced Kaggle ML agent engine and portable plugin for CLI agents (Claude Code, Codex, OpenCode, Gemini CLI, Antigravity)."
 readme = "README.md"
 license = { text = "MIT" }
@@ -17,3 +17,6 @@ kaggle-agent = "kaggle_agent.l7_surface.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+kaggle_agent = ["defaults.toml"]

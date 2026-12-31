@@ -75,7 +75,7 @@ class TestPersistenceAndGuard(unittest.TestCase):
             cfg = AgentConfig(db_path=str(db_path), audit_path=str(audit_path))
             with MemoryStore(db_path) as store:
                 engine = SelfImprovementEngine(cfg, store, clock=FixedClock(), audit=AuditLogger(audit_path))
-                for _ in range(2):
+                for _ in range(5):
                     engine.record_episode(
                         competition="glass-2026",
                         task_type="feature_eng",

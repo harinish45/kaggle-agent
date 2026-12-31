@@ -1,4 +1,4 @@
-"""Offline BM25-like lexical retriever for episodes and lessons (zero network/vector DB)."""
+"""Offline BM25-like lexical retriever with multiplicative boost gating (fixes B14)."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ def rank_bm25(
     limit: int = 4,
     boost_fn: Callable[[T], float] | None = None,
 ) -> List[T]:
-    """Rank items offline using BM25 + optional self-improvement efficiency boost."""
+    """Rank items offline using BM25; zero-match items can NEVER outrank lexical matches."""
     if not items or limit <= 0:
         return []
 
@@ -48,11 +48,11 @@ def rank_bm25(
     k1 = 1.5
     b = 0.75
 
-    scored: List[tuple[float, int, T]] = []
+    scored: List[tuple[int, float, int, T]] = []
     for idx, (item, toks) in enumerate(zip(items, doc_tokens)):
         tf = Counter(toks)
         dl = len(toks)
-        score = 0.0
+        bm25_score = 0.0
         for qtok in query_tokens:
             f = tf.get(qtok, 0)
             if f == 0:
@@ -60,10 +60,12 @@ def rank_bm25(
             df = doc_freqs.get(qtok, 0)
             idf = math.log(1.0 + (n_docs - df + 0.5) / (df + 0.5))
             denom = f + k1 * (1.0 - b + b * (dl / avgdl))
-            score += idf * ((f * (k1 + 1.0)) / denom)
-        if boost_fn is not None:
-            score += boost_fn(item)
-        scored.append((score, -idx, item))
+            bm25_score += idf * ((f * (k1 + 1.0)) / denom)
+        has_match = 1 if bm25_score > 0.0 else 0
+        boost = boost_fn(item) if boost_fn is not None else 0.0
+        # Multiplicative boost on matched docs only; non-matches always sort after matches.
+        final_score = bm25_score * (1.0 + max(-0.5, min(2.0, boost))) if has_match else boost
+        scored.append((has_match, final_score, -idx, item))
 
-    scored.sort(key=lambda t: (t[0], t[1]), reverse=True)
-    return [item for _, _, item in scored[:limit]]
+    scored.sort(key=lambda t: (t[0], t[1], t[2]), reverse=True)
+    return [item for _, _, _, item in scored[:limit]]

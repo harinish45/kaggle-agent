@@ -3,6 +3,28 @@
 All notable changes to this project will be documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.5.0] - 2027-01-01
+
+### Fixed
+- **B1/B20 (Persistent Session Ledger):** SQLite `session_usage` table wired into `PreflightGuard` and CLI `check`/`record-usage` so `max_session_tokens` persists across invocations.
+- **B2/D7 (Approval Gate & Quota):** Added `approved_at`, `approved_by`, one-time `challenge_code`, terminal state machine, and transactional quota enforcement.
+- **B3 (Concurrency):** `PRAGMA busy_timeout=5000` + `BEGIN IMMEDIATE` atomic transactions around episode/stats/lesson/router/approval writes.
+- **B4/B5 (Audit Hardening):** Cross-platform file locking (`msvcrt`/`fcntl`), recursive key + regex secret value redaction, HMAC-SHA256 chaining, and `verify-audit` command.
+- **B6 (Calibrated Estimator):** Class/script-weighted offline estimator (digits, punctuation, CJK, emoji) + optional `tiktoken` auto-detection.
+- **B7 (Compaction Structure):** Progressive tool-output trimming, head/tail clipping for oversized non-pinned messages, last user/assistant turn protection, consecutive-only summarization, orphan tool repair, and O(n) dropping.
+- **B8/B9/D1–D4 (CSV Profiler):** Raised `csv.field_size_limit`, encoding fallback (`utf-8-sig`/`latin-1`), explicit `truncated`/`uniqueCapped` flags, `__other__` target bucket, mixed-type threshold, and hard error on missing `--target`.
+- **B10 (Error Reflection):** Exception-class parsing, word-boundary regexes, and process exit-code mapping (`137 -> MEMORY`, `124 -> TIMEOUT`).
+- **B11–B15 (Self-Improvement):** UUID4 IDs, `SELECT COUNT(*)`, idempotency keys, separated POS/NEG lesson keys, failure-warning retrieval preservation, multiplicative BM25 gating, SQLite FTS5 indexing, fixed failure-penalty direction (S1), and verified-improvement promotion gate (S3).
+- **B16/R1/R3 (APEX-10):** Append-only `.apex/memory/_history.jsonl`, signature traversal guard, domain-scoped CPU routing, and reachable learned override threshold.
+- **B17/Q1–Q4 (Packaging & Licensing):** Packaged `defaults.toml` loaded via `importlib.resources`, unified version `0.5.0` + `--version`, `THIRD_PARTY_NOTICES.md`, and `sync-specialists` partial-clone cleanup + non-zero exit on failure.
+- **B18 (REJECT Payload):** `master` and `check` emit minimal diagnostic JSON on `REJECT` and support `--output-file`.
+
+### Added
+- `validate-submission` command (row count, ID order/set, duplicates, NaNs/Infs, probability bounds).
+- `run` command (executes local Python script with timeout, exit-code categorization, and JSON metric extraction).
+- `verify-audit` and `record-usage` commands.
+- Regression suite `tests/test_review_regressions.py`.
+
 ## [0.4.0] - 2026-12-31
 
 ### Added

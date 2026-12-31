@@ -1,4 +1,4 @@
-"""Offline pre-flight TokenGuard (ALLOW | SHRINK | REJECT) with zero network I/O."""
+"""Offline pre-flight TokenGuard (ALLOW | SHRINK | REJECT) with optional persistent ledger."""
 
 from __future__ import annotations
 
@@ -7,6 +7,8 @@ from typing import Optional, Sequence, Tuple
 
 from kaggle_agent.l1_persistence.audit import AuditLogger
 from kaggle_agent.l1_persistence.ledger import SessionLedger
+from kaggle_agent.l1_persistence.store import MemoryStore
+from kaggle_agent.l2_adapter.clock import Clock, SystemClock
 from kaggle_agent.l2_adapter.tokenizer import ResilientTokenizer
 from kaggle_agent.l3_strategy.compaction import compact_messages
 from kaggle_agent.l4_model.config import AgentConfig
@@ -25,7 +27,8 @@ class PreflightResult:
     reason: str
     tokenizer_fallbacks: int = 0
 
-    def to_dict(self) -> dict:
+    def to_summary_dict(self) -> dict:
+        """Compact wire output without echoing full message bodies."""
         return {
             "decision": self.decision.value,
             "reason": self.reason,
@@ -40,7 +43,12 @@ class PreflightResult:
             },
             "manifest": self.manifest.to_dict(),
             "tokenizerFallbacks": self.tokenizer_fallbacks,
-            "messages": [
+        }
+
+    def to_dict(self, include_messages: bool = True) -> dict:
+        out = self.to_summary_dict()
+        if include_messages and self.decision != GuardDecision.REJECT:
+            out["messages"] = [
                 {
                     "id": m.id,
                     "role": m.role,
@@ -49,8 +57,8 @@ class PreflightResult:
                     "content": m.content,
                 }
                 for m in self.messages
-            ],
-        }
+            ]
+        return out
 
 
 class PreflightGuard:
@@ -61,11 +69,17 @@ class PreflightGuard:
         config: AgentConfig,
         tokenizer: ResilientTokenizer | None = None,
         ledger: SessionLedger | None = None,
+        store: MemoryStore | None = None,
+        clock: Clock | None = None,
         audit: AuditLogger | None = None,
     ) -> None:
         self._config = config
-        self._tokenizer = tokenizer or ResilientTokenizer()
+        self._tokenizer = tokenizer or ResilientTokenizer(
+            chars_per_token=config.tokenguard.chars_per_token
+        )
         self._ledger = ledger or SessionLedger(config.max_session_tokens)
+        self._store = store
+        self._clock = clock or SystemClock()
         self._audit = audit
 
     def evaluate(
@@ -76,11 +90,15 @@ class PreflightGuard:
         tenant_id: str = "default",
         commit_session: bool = False,
     ) -> PreflightResult:
-        """Evaluate messages against model + session budget and compact if needed."""
+        """Evaluate messages against model + persistent session budget and compact if needed."""
         model = self._config.resolve_model(model_id)
-        snap = self._ledger.snapshot(tenant_id, session_id)
-        budget = compute_budget_plan(model, self._config.tokenguard, snap.remaining_tokens)
+        if self._store is not None:
+            used = self._store.get_session_used(tenant_id, session_id)
+            session_remaining = max(0, self._config.max_session_tokens - used)
+        else:
+            session_remaining = self._ledger.snapshot(tenant_id, session_id).remaining_tokens
 
+        budget = compute_budget_plan(model, self._config.tokenguard, session_remaining)
         result = compact_messages(
             messages=messages,
             input_budget=budget.effective_input_budget,
@@ -103,7 +121,12 @@ class PreflightGuard:
             reason = "Messages fit within input and session budgets."
 
         if commit_session and decision != GuardDecision.REJECT:
-            self._ledger.record(tenant_id, session_id, result.manifest.tokens_after)
+            if self._store is not None:
+                self._store.add_session_used(
+                    tenant_id, session_id, result.manifest.tokens_after, self._clock.now_iso()
+                )
+            else:
+                self._ledger.record(tenant_id, session_id, result.manifest.tokens_after)
 
         if self._audit is not None:
             event_type = (

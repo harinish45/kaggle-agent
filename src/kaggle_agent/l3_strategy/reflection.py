@@ -1,19 +1,37 @@
-"""Pure error categorization and lesson-rule extraction heuristics."""
+"""Pure error categorization with exception-class parsing, word boundaries, and exit codes."""
 
 from __future__ import annotations
 
+import re
+from typing import Optional
+
 from kaggle_agent.l4_model.memory import Episode, ErrorCategory, Outcome
 
-_ERROR_PATTERNS: tuple[tuple[ErrorCategory, tuple[str, ...]], ...] = (
-    (ErrorCategory.MEMORY, ("memoryerror", "out of memory", "oom", "killed")),
-    (ErrorCategory.LEAKAGE, ("leakage", "target leak", "future data", "fit_transform on full")),
-    (ErrorCategory.SHAPE, ("shape", "dimension", "mismatch", "broadcast", "x has", "features")),
-    (ErrorCategory.MISSING_COLUMN, ("keyerror", "not in index", "missing column", "no column")),
-    (ErrorCategory.DTYPE, ("dtype", "could not convert string", "nan", "inf", "typeerror")),
-    (ErrorCategory.TIMEOUT, ("timeout", "timed out", "deadline")),
-    (ErrorCategory.IMPORT, ("modulenotfounderror", "importerror", "no module named")),
-    (ErrorCategory.SYNTAX, ("syntaxerror", "indentationerror", "nameerror")),
+_EXCEPTION_MAP: tuple[tuple[re.Pattern[str], ErrorCategory], ...] = (
+    (re.compile(r"\b(?:MemoryError|OutOfMemoryError)\b"), ErrorCategory.MEMORY),
+    (re.compile(r"\bTimeout(?:Error|Expired)\b"), ErrorCategory.TIMEOUT),
+    (re.compile(r"\bKeyError\b"), ErrorCategory.MISSING_COLUMN),
+    (re.compile(r"\b(?:ModuleNotFoundError|ImportError)\b"), ErrorCategory.IMPORT),
+    (re.compile(r"\b(?:SyntaxError|IndentationError|NameError)\b"), ErrorCategory.SYNTAX),
+    (re.compile(r"\b(?:TypeError)\b"), ErrorCategory.DTYPE),
 )
+
+_ERROR_PATTERNS: tuple[tuple[ErrorCategory, re.Pattern[str]], ...] = (
+    (ErrorCategory.MEMORY, re.compile(r"\b(?:out of memory|oom|cuda out of memory|killed|sigkill)\b", re.I)),
+    (ErrorCategory.TIMEOUT, re.compile(r"\b(?:timeout|timed out|deadline exceeded)\b", re.I)),
+    (ErrorCategory.LEAKAGE, re.compile(r"\b(?:target leakage|data leakage|leakage|future data|fit_transform on full)\b", re.I)),
+    (ErrorCategory.MISSING_COLUMN, re.compile(r"\b(?:not in index|missing column|no column|column .+ not found)\b", re.I)),
+    (ErrorCategory.SHAPE, re.compile(r"\b(?:shape mismatch|dimension mismatch|operands could not be broadcast|found input variables with inconsistent numbers of samples)\b", re.I)),
+    (ErrorCategory.DTYPE, re.compile(r"\b(?:could not convert string|invalid dtype|contains nan|input contains infinity|inf values)\b", re.I)),
+    (ErrorCategory.IMPORT, re.compile(r"\bno module named\b", re.I)),
+    (ErrorCategory.SYNTAX, re.compile(r"\b(?:invalid syntax|unexpected indent|is not defined)\b", re.I)),
+)
+
+_EXIT_CODE_MAP: dict[int, ErrorCategory] = {
+    137: ErrorCategory.MEMORY,
+    -9: ErrorCategory.MEMORY,
+    124: ErrorCategory.TIMEOUT,
+}
 
 _FAILURE_RULES: dict[ErrorCategory, str] = {
     ErrorCategory.MEMORY: "Downcast numeric dtypes (float32/int32) and process batches or reduce n_estimators/max_bin.",
@@ -29,14 +47,18 @@ _FAILURE_RULES: dict[ErrorCategory, str] = {
 }
 
 
-def categorize_error(error_message: str) -> ErrorCategory:
-    """Deterministically categorize a Python/ML execution error message."""
+def categorize_error(error_message: str, exit_code: Optional[int] = None) -> ErrorCategory:
+    """Categorize execution errors via exit code, exception class name, then word-boundary regex."""
+    if exit_code is not None and exit_code in _EXIT_CODE_MAP:
+        return _EXIT_CODE_MAP[exit_code]
     if not error_message or not error_message.strip():
         return ErrorCategory.NONE
-    lower = error_message.lower()
-    for category, patterns in _ERROR_PATTERNS:
-        if any(pat in lower for pat in patterns):
-            return category
+    for pat, cat in _EXCEPTION_MAP:
+        if pat.search(error_message):
+            return cat
+    for cat, pat in _ERROR_PATTERNS:
+        if pat.search(error_message):
+            return cat
     return ErrorCategory.OTHER
 
 

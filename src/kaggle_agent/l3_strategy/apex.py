@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
+
+_TABULAR_LIKE = frozenset({"tabular", "structured", "lite", "small"})
 
 
 def bucket_rows(n_rows: int) -> str:
@@ -72,6 +73,7 @@ def route_apex(
     learned_weights: Optional[Mapping[str, float]] = None,
 ) -> dict:
     """ROUTER-10 strict JSON decision: never returns identical primary & challenger."""
+    d = domain.strip().lower()
     signature = build_task_signature(domain, metric, n_rows, n_cols, has_public_nb)
     primary, challenger = _default_pair(domain)
     reasons: List[str] = []
@@ -87,10 +89,11 @@ def route_apex(
         primary, challenger = "comind", "researchforge"
         reasons.append("has_public_nb=true and deadline<7d -> comind primary")
         confidence = 0.80
-    elif n_rows < 10_000 and not has_gpu:
+    elif d in _TABULAR_LIKE and n_rows < 10_000 and not has_gpu:
+        # Fixes R3: small-row CPU rule applies to tabular/lite, NOT CV/NLP image/text sets.
         primary = "mlexpert"
         challenger = "mle_star" if budget_hours <= 4.0 else "autokaggle"
-        reasons.append("n_rows<10k and no GPU -> mlexpert primary")
+        reasons.append("tabular/lite with n_rows<10k and no GPU -> mlexpert primary")
         confidence = 0.78
     elif budget_hours < 4.0:
         primary, challenger = "mlexpert", "mle_star"
@@ -101,12 +104,12 @@ def route_apex(
 
     if learned_weights:
         ranked = sorted(learned_weights.items(), key=lambda kv: kv[1], reverse=True)
-        if ranked and ranked[0][0] != primary and ranked[0][1] > 0.70 and not prior_winner:
+        # Reachable threshold (> 0.60 with n=5 Laplace smoothing once >= 2 wins exist).
+        if ranked and ranked[0][0] != primary and ranked[0][1] > 0.60 and not prior_winner:
             challenger = primary
             primary = ranked[0][0]
-            reasons.append(f"learned weight override -> {primary}")
+            reasons.append(f"learned weight override -> {primary} ({ranked[0][1]:.3f})")
 
-    # Guarantee primary != challenger invariant.
     if primary == challenger:
         challenger = "mle_star" if primary != "mle_star" else "researchforge"
 
@@ -190,7 +193,9 @@ def run_meta_evaluator(
         if old_val != rate:
             diffs.append({"signature": sig, "repo": repo, "old": old_val, "new": rate})
 
-    never_won = sorted(repo for repo, r in overall_runs.items() if r > 0 and overall_wins.get(repo, 0) == 0)
+    never_won = sorted(
+        repo for repo, r in overall_runs.items() if r >= 3 and overall_wins.get(repo, 0) == 0
+    )
     top_overall = None
     if overall_runs:
         scored = [

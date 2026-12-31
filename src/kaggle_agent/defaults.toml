@@ -1,0 +1,45 @@
+# Bundled defaults shipped inside the wheel (loaded via importlib.resources)
+
+[agent]
+default_model = "claude-sonnet-4"
+db_path = ".kaggle-agent/memory.sqlite3"
+audit_path = ".kaggle-agent/audit.jsonl"
+max_code_iterations = 4
+max_session_tokens = 250000
+max_lessons_per_prompt = 6
+max_few_shots_per_prompt = 4
+min_promotion_runs = 5
+promotion_min_success_rate = 0.65
+demotion_max_success_rate = 0.30
+ema_alpha = 0.35
+
+[tokenguard]
+safety_margin_ratio = 0.08
+default_output_reserve = 4096
+default_context_window = 128000
+chars_per_token = 3.2
+max_tool_output_chars = 1200
+
+[models.claude-sonnet-4]
+context_window = 200000
+output_reserve = 8192
+
+[models.claude-opus-4]
+context_window = 200000
+output_reserve = 8192
+
+[models.gpt-4o]
+context_window = 128000
+output_reserve = 4096
+
+[models.gpt-5]
+context_window = 400000
+output_reserve = 16384
+
+[models."gemini-2.5-pro"]
+context_window = 1000000
+output_reserve = 8192
+
+[models.local-default]
+context_window = 32768
+output_reserve = 2048

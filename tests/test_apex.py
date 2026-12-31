@@ -47,6 +47,7 @@ class TestApex10(unittest.TestCase):
         records = [
             {"task_signature": "tabular/acc/xs/narrow/false", "specialists_tried": ["mlexpert", "autokaggle"], "winner": "mlexpert"},
             {"task_signature": "tabular/acc/xs/narrow/false", "specialists_tried": ["mlexpert", "autokaggle"], "winner": "mlexpert"},
+            {"task_signature": "tabular/acc/xs/narrow/false", "specialists_tried": ["mlexpert", "autokaggle"], "winner": "mlexpert"},
             {"task_signature": "cv/auc/lg/wide/false", "specialists_tried": ["mlevolve"], "winner": None},
         ]
         report = run_meta_evaluator(records, smoothing_n=5)

@@ -59,10 +59,10 @@ class MasterEngine:
         self._audit = audit
         self._orchestrator = MetaOrchestrator(config, store, clock=self._clock, audit=audit)
         self._self_improve = SelfImprovementEngine(config, store, clock=self._clock, audit=audit)
-        self._guard = PreflightGuard(config, audit=audit)
+        self._guard = PreflightGuard(config, store=store, clock=self._clock, audit=audit)
 
     def doctor(self) -> dict:
-        """Verify local installation status across all 10 specialist repos + memory store."""
+        """Verify local installation status across all 10 specialist repos + exact memory counts."""
         ids = tuple(s.specialist_id for s in SPECIALIST_REGISTRY)
         inspected: List[InstalledSpecialist] = inspect_all_specialists(self._specialists_dir, ids)
         installed_count = sum(1 for item in inspected if item.installed)
@@ -73,10 +73,10 @@ class MasterEngine:
             "allInstalled": installed_count == len(inspected),
             "specialists": [item.to_dict() for item in inspected],
             "memory": {
-                "episodes": len(self._store.list_episodes(limit=10000)),
-                "lessons": len(self._store.list_lessons(limit=10000)),
-                "ideas": len(self._store.list_ideas(limit=10000)),
-                "gates": len(self._store.list_gate_records(limit=10000)),
+                "episodes": self._store.count_episodes(),
+                "lessons": self._store.count_lessons(),
+                "ideas": self._store.count_ideas(),
+                "gates": self._store.count_gates(),
             },
         }
 
@@ -97,19 +97,15 @@ class MasterEngine:
         session_id: str = "master",
     ) -> MasterRunResult:
         """Run the full 10-specialist unified pipeline with offline TokenGuard pre-flight."""
-        # 1. Inspect local specialist installations
         ids = tuple(s.specialist_id for s in SPECIALIST_REGISTRY)
         installed = inspect_all_specialists(self._specialists_dir, ids)
         installed_count = sum(1 for i in installed if i.installed)
 
-        # 2. Safe offline CSV profiling (optional)
         data_profile = (
             profile_csv(csv_path, target_column=target_column).to_dict()
             if csv_path
             else None
         )
-
-        # 3. Task factory + AutoKaggle 6-phase + MLE-STAR queries + AutoMLGen priors
         factory_spec = build_task_factory_spec(
             competition=competition,
             modality=modality,
@@ -119,8 +115,6 @@ class MasterEngine:
             target_column=target_column,
             submission_file=submission_file,
         )
-
-        # 4. Learned router decision (always attaches ResearchForge safety gate)
         route = self._orchestrator.route(
             competition=competition,
             modality=modality,
@@ -130,13 +124,10 @@ class MasterEngine:
             data_path=csv_path or "./data/train.csv",
             submission_file=submission_file,
         )
-
-        # 5. Shared memory retrieval: CoMind Idea Pool + self-improvement lessons/few-shots
         query = f"{competition} {modality.value} {metric} {target_column}"
         ideas = [i.to_dict() for i in self._orchestrator.search_ideas(query, competition=competition)]
         memory_ctx = self._self_improve.retrieve_context(query)
 
-        # 6. Build TokenGuard-bounded context messages (pinned invariants protected)
         messages = [
             ContextMessage(
                 id="tg-pinned-rules",
@@ -194,36 +185,39 @@ class MasterEngine:
             messages=messages,
             model_id=model_id,
             session_id=session_id,
+            commit_session=True,
         )
 
-        payload = {
-            "competition": competition,
-            "modality": modality.value,
-            "metric": metric,
-            "direction": direction,
-            "localSpecialists": {
-                "installed": installed_count,
-                "total": len(installed),
-                "allInstalled": installed_count == len(installed),
-                "dir": self._specialists_dir,
-            },
-            "route": route.to_dict(),
-            "searchConfig": {
-                "mcgsExplorationC": round(piecewise_decay_c(0), 4),
-                "pesPhase": PESPhase.PLAN.value,
-            },
-            "factory": factory_spec,
-            "dataProfile": data_profile,
-            "memoryContext": memory_ctx,
-            "ideaPool": ideas,
-            "tokenguard": {
-                "decision": guard_res.decision.value,
-                "reason": guard_res.reason,
-                "budget": guard_res.to_dict()["budget"],
-                "manifest": guard_res.manifest.to_dict(),
-                "tokenizerFallbacks": guard_res.tokenizer_fallbacks,
-            },
-        }
+        # B18: On REJECT emit minimal diagnostic payload — never leak full raw context!
+        if guard_res.decision == GuardDecision.REJECT:
+            payload = {
+                "competition": competition,
+                "modality": modality.value,
+                "tokenguard": guard_res.to_summary_dict(),
+            }
+        else:
+            payload = {
+                "competition": competition,
+                "modality": modality.value,
+                "metric": metric,
+                "direction": direction,
+                "localSpecialists": {
+                    "installed": installed_count,
+                    "total": len(installed),
+                    "allInstalled": installed_count == len(installed),
+                    "dir": self._specialists_dir,
+                },
+                "route": route.to_dict(),
+                "searchConfig": {
+                    "mcgsExplorationC": round(piecewise_decay_c(0), 4),
+                    "pesPhase": PESPhase.PLAN.value,
+                },
+                "factory": factory_spec,
+                "dataProfile": data_profile,
+                "memoryContext": memory_ctx,
+                "ideaPool": ideas,
+                "tokenguard": guard_res.to_summary_dict(),
+            }
 
         if self._audit is not None:
             self._audit.emit(

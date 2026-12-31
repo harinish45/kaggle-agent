@@ -1,8 +1,9 @@
-"""Self-improving orchestration loop: record -> reflect -> evolve -> retrieve."""
+"""Self-improving orchestration loop: atomic writes, UUID4 IDs, idempotency, FTS5-backed retrieval."""
 
 from __future__ import annotations
 
 import hashlib
+import uuid
 from dataclasses import dataclass
 from typing import List, Optional
 
@@ -22,6 +23,7 @@ from kaggle_agent.l4_model.memory import (
     StrategyStats,
     StrategyStatus,
 )
+from kaggle_agent.l5_policy.evolution import update_strategy_stats
 
 
 @dataclass(frozen=True)
@@ -31,10 +33,12 @@ class RecordOutcomeResult:
     episode: Episode
     lesson: Lesson
     strategy_stats: StrategyStats
+    deduplicated: bool = False
 
     def to_dict(self) -> dict:
         return {
             "episodeId": self.episode.episode_id,
+            "deduplicated": self.deduplicated,
             "outcome": self.episode.outcome.value,
             "metricGain": round(self.episode.metric_gain(), 6),
             "errorCategory": self.episode.error_category.value,
@@ -58,7 +62,7 @@ class RecordOutcomeResult:
 
 
 class SelfImprovementEngine:
-    """Compounds agent efficiency across Kaggle runs using local SQLite + BM25."""
+    """Compounds agent efficiency across Kaggle runs using atomic SQLite + FTS5/BM25."""
 
     def __init__(
         self,
@@ -87,75 +91,109 @@ class SelfImprovementEngine:
         iterations_to_pass: int = 1,
         metric_before: Optional[float] = None,
         metric_after: Optional[float] = None,
+        metric_std: Optional[float] = None,
         error_message: str = "",
+        exit_code: Optional[int] = None,
+        idempotency_key: Optional[str] = None,
         session_id: str = "default",
     ) -> RecordOutcomeResult:
-        """Persist episode, extract/update lesson, and recompute EMA strategy stats."""
+        """Atomically persist episode, separate positive/negative lessons, and update EMA stats."""
+        if tokens_used < 0:
+            raise ValueError("tokens_used cannot be negative")
+        if outcome in (Outcome.IMPROVED, Outcome.REGRESSED) and (
+            metric_before is None or metric_after is None
+        ):
+            raise ValueError(
+                f"outcome={outcome.value} requires both metric_before and metric_after"
+            )
+
         now_iso = self._clock.now_iso()
         code_hash = hashlib.sha256(code_summary.encode("utf-8")).hexdigest()[:16]
-        seq = len(self._store.list_episodes(limit=100000)) + 1
-        ep_seed = f"{seq}:{now_iso}:{competition}:{task_type}:{strategy_name}:{code_hash}"
-        episode_id = f"ep_{hashlib.sha256(ep_seed.encode('utf-8')).hexdigest()[:12]}"
-
-        error_cat = categorize_error(error_message) if error_message else ErrorCategory.NONE
-        episode = Episode(
-            episode_id=episode_id,
-            competition=competition,
-            task_type=task_type,
-            strategy_name=strategy_name,
-            task_description=task_description,
-            code_summary=code_summary,
-            code_hash=code_hash,
-            metric_name=metric_name,
-            metric_direction=metric_direction,
-            metric_before=metric_before,
-            metric_after=metric_after,
-            tokens_used=max(0, int(tokens_used)),
-            iterations_to_pass=max(1, int(iterations_to_pass)),
-            outcome=outcome,
-            error_category=error_cat,
-            error_message=error_message[:500],
-            created_at=now_iso,
+        error_cat = (
+            categorize_error(error_message, exit_code=exit_code)
+            if (error_message or exit_code is not None)
+            else ErrorCategory.NONE
         )
-        self._store.save_episode(episode)
 
-        # Update rolling EMA strategy stats.
-        from kaggle_agent.l5_policy.evolution import update_strategy_stats
-
-        existing_stats = self._store.get_strategy_stats(task_type, strategy_name)
-        updated_stats = update_strategy_stats(
-            existing_stats, episode, self._config.evolution, now_iso
-        )
-        self._store.upsert_strategy_stats(updated_stats)
-
-        # Derive or reinforce durable lesson.
-        lesson_key = f"{task_type}:{strategy_name}:{error_cat.value}"
+        # Separate lesson keys by polarity so wins NEVER overwrite failure warnings (B12/S6).
+        polarity = "POS" if outcome in (Outcome.IMPROVED, Outcome.SUCCEEDED) else "NEG"
+        lesson_key = f"{task_type}:{strategy_name}:{error_cat.value}:{polarity}"
         lesson_id = f"ls_{hashlib.sha256(lesson_key.encode('utf-8')).hexdigest()[:12]}"
-        prev_lesson = self._store.get_lesson(lesson_id)
-        is_pos = outcome in (Outcome.IMPROVED, Outcome.SUCCEEDED)
-        pos_count = (prev_lesson.positive_count if prev_lesson else 0) + (1 if is_pos else 0)
-        neg_count = (prev_lesson.negative_count if prev_lesson else 0) + (0 if is_pos else 1)
-        evidence = pos_count + neg_count
-        # Laplace-smoothed confidence in [0.1, 0.99].
-        confidence = round(min(0.99, max(0.10, (pos_count + 1.0) / (evidence + 2.0))), 4)
-        rule_text = extract_lesson_rule(episode)
-        status = updated_stats.status if evidence >= self._config.evolution.min_promotion_runs else StrategyStatus.CANDIDATE
 
-        lesson = Lesson(
-            lesson_id=lesson_id,
-            scope="global",
-            task_type=task_type,
-            error_category=error_cat,
-            strategy_name=strategy_name,
-            rule_text=rule_text,
-            confidence=confidence,
-            evidence_count=evidence,
-            positive_count=pos_count,
-            negative_count=neg_count,
-            status=status,
-            updated_at=now_iso,
-        )
-        self._store.upsert_lesson(lesson)
+        with self._store.atomic():
+            if idempotency_key:
+                existing_ep = self._store.get_episode_by_idempotency_key(idempotency_key)
+                if existing_ep is not None:
+                    stats = self._store.get_strategy_stats(task_type, strategy_name)
+                    lesson = self._store.get_lesson(lesson_id)
+                    assert stats is not None and lesson is not None
+                    return RecordOutcomeResult(
+                        episode=existing_ep,
+                        lesson=lesson,
+                        strategy_stats=stats,
+                        deduplicated=True,
+                    )
+
+            episode_id = f"ep_{uuid.uuid4().hex[:12]}"
+            episode = Episode(
+                episode_id=episode_id,
+                competition=competition,
+                task_type=task_type,
+                strategy_name=strategy_name,
+                task_description=task_description,
+                code_summary=code_summary,
+                code_hash=code_hash,
+                metric_name=metric_name,
+                metric_direction=metric_direction,
+                metric_before=metric_before,
+                metric_after=metric_after,
+                tokens_used=int(tokens_used),
+                iterations_to_pass=max(1, int(iterations_to_pass)),
+                outcome=outcome,
+                error_category=error_cat,
+                error_message=error_message[:500],
+                created_at=now_iso,
+            )
+            self._store.save_episode(
+                episode,
+                idempotency_key=idempotency_key,
+                metric_std=metric_std,
+                commit=False,
+            )
+
+            existing_stats = self._store.get_strategy_stats(task_type, strategy_name)
+            updated_stats = update_strategy_stats(
+                existing_stats, episode, self._config.evolution, now_iso
+            )
+            self._store.upsert_strategy_stats(updated_stats, commit=False)
+
+            prev_lesson = self._store.get_lesson(lesson_id)
+            pos_count = (prev_lesson.positive_count if prev_lesson else 0) + (1 if polarity == "POS" else 0)
+            neg_count = (prev_lesson.negative_count if prev_lesson else 0) + (1 if polarity == "NEG" else 0)
+            evidence = pos_count + neg_count
+            # Confidence measures evidence strength that this specific rule holds (never punishes failure warnings!).
+            confidence = round(min(0.99, max(0.30, (evidence) / (evidence + 2.0))), 4)
+            rule_text = prev_lesson.rule_text if prev_lesson else extract_lesson_rule(episode)
+            status = (
+                StrategyStatus.PROMOTED
+                if evidence >= self._config.evolution.min_promotion_runs
+                else StrategyStatus.CANDIDATE
+            )
+            lesson = Lesson(
+                lesson_id=lesson_id,
+                scope="global",
+                task_type=task_type,
+                error_category=error_cat,
+                strategy_name=strategy_name,
+                rule_text=rule_text,
+                confidence=confidence,
+                evidence_count=evidence,
+                positive_count=pos_count,
+                negative_count=neg_count,
+                status=status,
+                updated_at=now_iso,
+            )
+            self._store.upsert_lesson(lesson, commit=False)
 
         if self._audit is not None:
             self._audit.emit(
@@ -177,23 +215,27 @@ class SelfImprovementEngine:
         query: str,
         task_type: Optional[str] = None,
     ) -> dict:
-        """Retrieve top BM25 lessons and few-shot episodes boosted by verified efficiency."""
-        all_lessons = self._store.list_lessons(task_type=task_type, limit=200)
-        all_episodes = self._store.list_episodes(task_type=task_type, limit=200)
+        """Retrieve top lessons and few-shot episodes (FTS5-backed when available)."""
+        all_lessons = self._store.list_lessons(task_type=task_type, limit=500)
+        fts_episodes = self._store.search_episodes_fts(query, limit=50) if query.strip() else []
+        all_episodes = fts_episodes or self._store.list_episodes(task_type=task_type, limit=500)
+        if task_type:
+            all_episodes = [e for e in all_episodes if e.task_type == task_type]
+
         stats_map = {
             (s.task_type, s.strategy_name): s
             for s in self._store.list_strategy_stats(task_type=task_type)
         }
 
         def lesson_boost(ls: Lesson) -> float:
-            status_bonus = 1.5 if ls.status == StrategyStatus.PROMOTED else (-1.0 if ls.status == StrategyStatus.DEMOTED else 0.0)
-            return ls.confidence + status_bonus
+            # Failure warnings (negative_count > 0) stay competitive instead of getting buried!
+            warning_bonus = 0.2 if ls.negative_count > 0 else 0.0
+            return ls.confidence * 0.5 + warning_bonus
 
         def episode_boost(ep: Episode) -> float:
             st = stats_map.get((ep.task_type, ep.strategy_name))
             eff = st.ema_efficiency if st else 0.0
-            gain_bonus = 1.0 if ep.outcome == Outcome.IMPROVED else (0.3 if ep.outcome == Outcome.SUCCEEDED else -0.5)
-            return gain_bonus + max(-1.0, min(2.0, eff * 0.25))
+            return max(-0.5, min(1.0, eff * 0.1))
 
         top_lessons = rank_bm25(
             query=query,
@@ -218,6 +260,7 @@ class SelfImprovementEngine:
                     "status": l.status.value,
                     "confidence": l.confidence,
                     "rule": l.rule_text,
+                    "polarity": "AVOID" if l.negative_count > 0 and l.positive_count == 0 else "WORKS",
                 }
                 for l in top_lessons
             ],
@@ -230,6 +273,7 @@ class SelfImprovementEngine:
                     "outcome": e.outcome.value,
                     "metricGain": round(e.metric_gain(), 6),
                     "tokensUsed": e.tokens_used,
+                    "errorCategory": e.error_category.value,
                     "summary": e.code_summary,
                 }
                 for e in top_episodes
