@@ -14,6 +14,11 @@ from typing import Any, Dict, List, Optional, Sequence
 from kaggle_agent.l1_persistence.audit import AuditLogger
 from kaggle_agent.l1_persistence.store import MemoryStore
 from kaggle_agent.l2_adapter.dataset import profile_csv
+from kaggle_agent.l3_strategy.apex import (
+    route_apex,
+    run_meta_evaluator,
+    should_kill_primary,
+)
 from kaggle_agent.l3_strategy.factory import build_task_factory_spec
 from kaggle_agent.l3_strategy.mcgs import (
     MCGSNode,
@@ -296,6 +301,31 @@ def _build_parser() -> argparse.ArgumentParser:
     p_master.add_argument("--model")
     p_master.add_argument("--session-id", default="master")
     p_master.add_argument("--specialists-dir", default=".kaggle-agent/specialists")
+
+    # APEX-10 orchestration subcommands
+    p_ar = sub.add_parser("apex-route", help="ROUTER-10 strict JSON routing decision with task signature.")
+    p_ar.add_argument("--domain", required=True)
+    p_ar.add_argument("--metric", required=True)
+    p_ar.add_argument("--rows", type=int, required=True)
+    p_ar.add_argument("--cols", type=int, required=True)
+    p_ar.add_argument("--has-public-nb", action="store_true")
+    p_ar.add_argument("--deadline-days", type=float, default=14.0)
+    p_ar.add_argument("--has-gpu", action="store_true")
+    p_ar.add_argument("--budget-hours", type=float, default=4.0)
+    p_ar.add_argument("--memory-dir", default=".apex/memory")
+
+    p_ak = sub.add_parser("apex-kill-check", help="Evaluate APEX-10 40%% budget kill-switch for primary specialist.")
+    p_ak.add_argument("--elapsed-ratio", type=float, required=True)
+    p_ak.add_argument("--improving", action="store_true")
+    p_ak.add_argument("--threshold", type=float, default=0.40)
+
+    p_am = sub.add_parser("apex-memorize", help="Write an APEX-10 memory JSON record to .apex/memory/.")
+    p_am.add_argument("--input", required=True, help="JSON file matching APEX-10 memory schema.")
+    p_am.add_argument("--memory-dir", default=".apex/memory")
+
+    p_ae = sub.add_parser("apex-meta-eval", help="Run META-EVALUATOR (Laplace n=5) across .apex/memory/*.json.")
+    p_ae.add_argument("--memory-dir", default=".apex/memory")
+    p_ae.add_argument("--smoothing-n", type=int, default=5)
     return parser
 
 
@@ -306,6 +336,73 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         cfg = load_config(args.config)
         audit = AuditLogger(cfg.audit_path)
+
+        if args.command == "apex-route":
+            mem_dir = Path(args.memory_dir)
+            weights_file = mem_dir / "_router_weights.json"
+            all_weights: Dict[str, Dict[str, float]] = {}
+            if weights_file.is_file():
+                all_weights = json.loads(weights_file.read_text(encoding="utf-8"))
+            from kaggle_agent.l3_strategy.apex import build_task_signature
+            sig = build_task_signature(args.domain, args.metric, args.rows, args.cols, args.has_public_nb)
+            prior_winner = None
+            sig_file = mem_dir / f"{sig.replace('/', '__')}.json"
+            if sig_file.is_file():
+                prior_winner = json.loads(sig_file.read_text(encoding="utf-8")).get("winner")
+            decision = route_apex(
+                domain=args.domain,
+                metric=args.metric,
+                n_rows=args.rows,
+                n_cols=args.cols,
+                has_public_nb=args.has_public_nb,
+                deadline_days=args.deadline_days,
+                has_gpu=args.has_gpu,
+                budget_hours=args.budget_hours,
+                prior_winner=prior_winner,
+                learned_weights=all_weights.get(sig),
+            )
+            _emit_json(decision)
+            return int(ExitCode.OK)
+
+        if args.command == "apex-kill-check":
+            _emit_json(
+                should_kill_primary(
+                    elapsed_ratio=args.elapsed_ratio,
+                    on_pace_to_improve=args.improving,
+                    kill_switch_ratio=args.threshold,
+                )
+            )
+            return int(ExitCode.OK)
+
+        if args.command == "apex-memorize":
+            mem_dir = Path(args.memory_dir)
+            mem_dir.mkdir(parents=True, exist_ok=True)
+            rec = json.loads(Path(args.input).read_text(encoding="utf-8"))
+            sig = str(rec["task_signature"])
+            out_path = mem_dir / f"{sig.replace('/', '__')}.json"
+            out_path.write_text(json.dumps(rec, indent=2), encoding="utf-8")
+            _emit_json({"saved": str(out_path), "task_signature": sig})
+            return int(ExitCode.OK)
+
+        if args.command == "apex-meta-eval":
+            mem_dir = Path(args.memory_dir)
+            records = []
+            if mem_dir.is_dir():
+                for p in sorted(mem_dir.glob("*.json")):
+                    if p.name.startswith("_"):
+                        continue
+                    records.append(json.loads(p.read_text(encoding="utf-8")))
+            weights_file = mem_dir / "_router_weights.json"
+            prev_weights = (
+                json.loads(weights_file.read_text(encoding="utf-8"))
+                if weights_file.is_file()
+                else {}
+            )
+            report = run_meta_evaluator(records, previous_weights=prev_weights, smoothing_n=args.smoothing_n)
+            mem_dir.mkdir(parents=True, exist_ok=True)
+            weights_file.write_text(json.dumps(report["weights"], indent=2), encoding="utf-8")
+            _emit_json(report)
+            return int(ExitCode.OK)
 
         if args.command == "factory":
             spec = build_task_factory_spec(

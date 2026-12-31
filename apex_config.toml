@@ -1,0 +1,33 @@
+# APEX-10 single unified configuration for kaggle-agent
+# Shared runtime artifacts stay in .apex/ (gitignored); prompt specs live in apex/prompts/
+
+[apex]
+name = "APEX-10"
+compute_profile = "cpu_laptop"
+default_budget_hours = 4.0
+has_gpu = false
+kill_switch_ratio = 0.40
+laplace_smoothing_n = 5
+meta_eval_interval = 5
+require_human_approval = true
+daily_submission_limit = 5
+
+[paths]
+shared_data = ".apex/shared/data"
+shared_eval = ".apex/shared/eval"
+shared_subs = ".apex/shared/subs"
+memory_dir = ".apex/memory"
+router_weights = ".apex/memory/_router_weights.json"
+specialists_dir = ".kaggle-agent/specialists"
+
+[specialists]
+mlevolve = ".kaggle-agent/specialists/mlevolve"
+mlexpert = ".kaggle-agent/specialists/mlexpert"
+comind = ".kaggle-agent/specialists/comind"
+kapso = ".kaggle-agent/specialists/kapso"
+loongflow = ".kaggle-agent/specialists/loongflow"
+aibuildai = ".kaggle-agent/specialists/aibuildai"
+mle_star = ".kaggle-agent/specialists/mle_star"
+autokaggle = ".kaggle-agent/specialists/autokaggle"
+researchforge = ".kaggle-agent/specialists/researchforge"
+automlgen = ".kaggle-agent/specialists/automlgen"
