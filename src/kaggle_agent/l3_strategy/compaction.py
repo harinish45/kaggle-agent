@@ -35,33 +35,41 @@ def _content_hash(msg: ContextMessage) -> str:
 
 
 def _dedupe(messages: Sequence[ContextMessage]) -> Tuple[List[ContextMessage], List[str]]:
-    """Keep pinned and latest protected user/assistant turns; drop earlier duplicates."""
+    """Keep pinned and latest protected user/assistant turns in place; drop earlier duplicates."""
     protected = _protected_recent_ids(messages)
     seen: dict[str, int] = {}
-    kept: List[ContextMessage] = []
+    kept: List[ContextMessage | None] = []
     dropped: List[str] = []
     for msg in messages:
         digest = _content_hash(msg)
         if digest in seen:
             idx = seen[digest]
             existing = kept[idx]
-            if existing.effective_priority() == Priority.PINNED:
+            if existing is None or existing.effective_priority() == Priority.PINNED:
+                # 2.1b: Keep a protected latest user/assistant turn even if it duplicates a PINNED turn.
+                if msg.id in protected and existing is not None:
+                    kept.append(msg)
+                    continue
                 dropped.append(msg.id)
                 continue
             if msg.effective_priority() == Priority.PINNED:
                 dropped.append(existing.id)
-                kept[idx] = msg
+                kept[idx] = None
+                seen[digest] = len(kept)
+                kept.append(msg)
                 continue
-            # 2.8: Never drop the latest user/assistant turn — evict the earlier duplicate instead.
-            if msg.id in protected and existing.id not in protected:
+            # 2.8 / R9: Evict earlier duplicate in place and append protected turn at its own position.
+            if msg.id in protected and (existing.id not in protected or existing.id == msg.id):
                 dropped.append(existing.id)
-                kept[idx] = msg
+                kept[idx] = None
+                seen[digest] = len(kept)
+                kept.append(msg)
                 continue
             dropped.append(msg.id)
             continue
         seen[digest] = len(kept)
         kept.append(msg)
-    return kept, dropped
+    return [m for m in kept if m is not None], dropped
 
 
 def _clip_text(text: str, max_chars: int) -> str:

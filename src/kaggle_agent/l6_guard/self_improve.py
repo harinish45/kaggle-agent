@@ -63,6 +63,42 @@ class RecordOutcomeResult:
         }
 
 
+def _lesson_id_json(task_type: str, strategy_name: str, error_cat: str, polarity: str) -> str:
+    """Collision-free JSON-encoded lesson ID (4.10)."""
+    key = json.dumps([task_type, strategy_name, error_cat, polarity])
+    return f"ls_{hashlib.sha256(key.encode('utf-8')).hexdigest()[:12]}"
+
+
+def _lesson_id_legacy(task_type: str, strategy_name: str, error_cat: str, polarity: str) -> str:
+    """Pre-v0.5.4 ':'-joined lesson ID kept strictly for backward-compatible lookup (R4/R5)."""
+    key = f"{task_type}:{strategy_name}:{error_cat}:{polarity}"
+    return f"ls_{hashlib.sha256(key.encode('utf-8')).hexdigest()[:12]}"
+
+
+def _resolve_existing_lesson(
+    store: MemoryStore,
+    task_type: str,
+    strategy_name: str,
+    error_cat: ErrorCategory,
+    polarity: str,
+) -> Optional[Lesson]:
+    """Find an existing lesson under the JSON ID, or a matching legacy v0.5.3 ID without risking collisions."""
+    existing = store.get_lesson(_lesson_id_json(task_type, strategy_name, error_cat.value, polarity))
+    if existing is not None:
+        return existing
+    legacy = store.get_lesson(_lesson_id_legacy(task_type, strategy_name, error_cat.value, polarity))
+    if legacy is not None:
+        legacy_pol = "POS" if (legacy.positive_count > 0 or legacy.negative_count == 0) else "NEG"
+        if (
+            legacy.task_type == task_type
+            and legacy.strategy_name == strategy_name
+            and legacy.error_category == error_cat
+            and legacy_pol == polarity
+        ):
+            return legacy
+    return None
+
+
 class SelfImprovementEngine:
     """Compounds agent efficiency across Kaggle runs using atomic SQLite + FTS5/BM25."""
 
@@ -135,9 +171,6 @@ class SelfImprovementEngine:
 
         # Separate lesson keys by polarity with collision-free JSON encoding (B12/S6/4.10).
         polarity = "POS" if outcome in (Outcome.IMPROVED, Outcome.SUCCEEDED) else "NEG"
-        lesson_key = json.dumps([task_type, strategy_name, error_cat.value, polarity])
-        lesson_id = f"ls_{hashlib.sha256(lesson_key.encode('utf-8')).hexdigest()[:12]}"
-
         with self._store.atomic():
             if idempotency_key:
                 existing_ep = self._store.get_episode_by_idempotency_key(idempotency_key)
@@ -146,9 +179,13 @@ class SelfImprovementEngine:
                         existing_ep.task_type, existing_ep.strategy_name
                     )
                     pol = "POS" if existing_ep.outcome in (Outcome.IMPROVED, Outcome.SUCCEEDED) else "NEG"
-                    lk = json.dumps([existing_ep.task_type, existing_ep.strategy_name, existing_ep.error_category.value, pol])
-                    lid = f"ls_{hashlib.sha256(lk.encode('utf-8')).hexdigest()[:12]}"
-                    lesson = self._store.get_lesson(lid)
+                    lesson = _resolve_existing_lesson(
+                        self._store,
+                        existing_ep.task_type,
+                        existing_ep.strategy_name,
+                        existing_ep.error_category,
+                        pol,
+                    )
                     if stats is None or lesson is None:
                         raise RuntimeError(f"Incomplete state for idempotency_key={idempotency_key}")
                     return RecordOutcomeResult(
@@ -191,7 +228,14 @@ class SelfImprovementEngine:
             )
             self._store.upsert_strategy_stats(updated_stats, commit=False)
 
-            prev_lesson = self._store.get_lesson(lesson_id)
+            prev_lesson = _resolve_existing_lesson(
+                self._store, task_type, strategy_name, error_cat, polarity
+            )
+            lesson_id = (
+                prev_lesson.lesson_id
+                if prev_lesson is not None
+                else _lesson_id_json(task_type, strategy_name, error_cat.value, polarity)
+            )
             pos_count = (prev_lesson.positive_count if prev_lesson else 0) + (1 if polarity == "POS" else 0)
             neg_count = (prev_lesson.negative_count if prev_lesson else 0) + (1 if polarity == "NEG" else 0)
             evidence = pos_count + neg_count

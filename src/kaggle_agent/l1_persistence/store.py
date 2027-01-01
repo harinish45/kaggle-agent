@@ -198,33 +198,60 @@ class MemoryStore:
                 );
                 """
             )
-            # N2 + 3.3: backfill missing OR NULL search_text FTS rows atomically.
-            self._conn.execute(
-                """
-                INSERT INTO episodes_fts (episode_id, search_text)
-                SELECT e.episode_id, e.task_type || ' ' || e.strategy_name || ' ' || e.task_description || ' ' || e.code_summary
-                FROM episodes e
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM episodes_fts f
-                    WHERE f.episode_id = e.episode_id AND f.search_text IS NOT NULL
+            # R3 + N2 + 3.3: Gate backfill behind O(N) count/NULL checks and materialize IDs into a TEMP TABLE
+            # inside BEGIN IMMEDIATE to avoid O(N*M) correlated FTS5 scans and concurrent double-backfills.
+            with self.atomic():
+                self._backfill_fts_table(
+                    base_table="episodes",
+                    fts_table="episodes_fts",
+                    id_col="episode_id",
+                    text_expr="e.task_type || ' ' || e.strategy_name || ' ' || e.task_description || ' ' || e.code_summary",
+                    temp_table="_ok_ep_ids",
                 )
-                """
-            )
-            self._conn.execute(
-                """
-                INSERT INTO lessons_fts (lesson_id, search_text)
-                SELECT l.lesson_id, l.task_type || ' ' || l.strategy_name || ' ' || l.error_category || ' ' || l.rule_text
-                FROM lessons l
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM lessons_fts f
-                    WHERE f.lesson_id = l.lesson_id AND f.search_text IS NOT NULL
+                self._backfill_fts_table(
+                    base_table="lessons",
+                    fts_table="lessons_fts",
+                    id_col="lesson_id",
+                    text_expr="e.task_type || ' ' || e.strategy_name || ' ' || e.error_category || ' ' || e.rule_text",
+                    temp_table="_ok_ls_ids",
                 )
-                """
-            )
-            self._conn.commit()
             self._has_fts5 = True
         except sqlite3.OperationalError:
+            if self._conn.in_transaction:
+                self._conn.rollback()
             self._has_fts5 = False
+
+    def _backfill_fts_table(
+        self,
+        *,
+        base_table: str,
+        fts_table: str,
+        id_col: str,
+        text_expr: str,
+        temp_table: str,
+    ) -> None:
+        base_count = int(self._conn.execute(f"SELECT COUNT(*) FROM {base_table}").fetchone()[0])
+        fts_count = int(self._conn.execute(f"SELECT COUNT(*) FROM {fts_table}").fetchone()[0])
+        has_null = (
+            self._conn.execute(f"SELECT 1 FROM {fts_table} WHERE search_text IS NULL LIMIT 1").fetchone()
+            is not None
+        )
+        if base_count == fts_count and not has_null:
+            return
+        if has_null:
+            self._conn.execute(f"DELETE FROM {fts_table} WHERE search_text IS NULL")
+        self._conn.execute(f"DROP TABLE IF EXISTS temp.{temp_table}")
+        self._conn.execute(f"CREATE TEMP TABLE {temp_table} (id TEXT PRIMARY KEY)")
+        self._conn.execute(
+            f"INSERT OR IGNORE INTO temp.{temp_table} (id) "
+            f"SELECT {id_col} FROM {fts_table} WHERE search_text IS NOT NULL"
+        )
+        self._conn.execute(
+            f"INSERT INTO {fts_table} ({id_col}, search_text) "
+            f"SELECT e.{id_col}, {text_expr} FROM {base_table} e "
+            f"WHERE e.{id_col} NOT IN (SELECT id FROM temp.{temp_table})"
+        )
+        self._conn.execute(f"DROP TABLE IF EXISTS temp.{temp_table}")
 
     def count_episodes(self) -> int:
         return int(self._conn.execute("SELECT COUNT(*) FROM episodes").fetchone()[0])
@@ -310,45 +337,50 @@ class MemoryStore:
         metric_std: Optional[float] = None,
         commit: bool = True,
     ) -> None:
-        self._conn.execute(
-            """
-            INSERT INTO episodes (
-                episode_id, competition, task_type, strategy_name, task_description,
-                code_summary, code_hash, metric_name, metric_direction, metric_before,
-                metric_after, metric_std, tokens_used, iterations_to_pass, outcome,
-                error_category, error_message, idempotency_key, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                episode.episode_id,
-                episode.competition,
-                episode.task_type,
-                episode.strategy_name,
-                episode.task_description,
-                episode.code_summary,
-                episode.code_hash,
-                episode.metric_name,
-                episode.metric_direction.value,
-                episode.metric_before,
-                episode.metric_after,
-                metric_std,
-                episode.tokens_used,
-                episode.iterations_to_pass,
-                episode.outcome.value,
-                episode.error_category.value,
-                episode.error_message,
-                idempotency_key,
-                episode.created_at,
-            ),
-        )
-        if self._has_fts5:
-            text = f"{episode.task_type} {episode.strategy_name} {episode.task_description} {episode.code_summary}"
+        try:
             self._conn.execute(
-                "INSERT INTO episodes_fts (episode_id, search_text) VALUES (?, ?)",
-                (episode.episode_id, text),
+                """
+                INSERT INTO episodes (
+                    episode_id, competition, task_type, strategy_name, task_description,
+                    code_summary, code_hash, metric_name, metric_direction, metric_before,
+                    metric_after, metric_std, tokens_used, iterations_to_pass, outcome,
+                    error_category, error_message, idempotency_key, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    episode.episode_id,
+                    episode.competition,
+                    episode.task_type,
+                    episode.strategy_name,
+                    episode.task_description,
+                    episode.code_summary,
+                    episode.code_hash,
+                    episode.metric_name,
+                    episode.metric_direction.value,
+                    episode.metric_before,
+                    episode.metric_after,
+                    metric_std,
+                    episode.tokens_used,
+                    episode.iterations_to_pass,
+                    episode.outcome.value,
+                    episode.error_category.value,
+                    episode.error_message,
+                    idempotency_key,
+                    episode.created_at,
+                ),
             )
-        if commit:
-            self._conn.commit()
+            if self._has_fts5:
+                text = f"{episode.task_type} {episode.strategy_name} {episode.task_description} {episode.code_summary}"
+                self._conn.execute(
+                    "INSERT INTO episodes_fts (episode_id, search_text) VALUES (?, ?)",
+                    (episode.episode_id, text),
+                )
+            if commit:
+                self._conn.commit()
+        except Exception:
+            if commit:
+                self._conn.rollback()
+            raise
 
     def search_episodes_fts(
         self,
@@ -448,39 +480,44 @@ class MemoryStore:
         )
 
     def upsert_strategy_stats(self, stats: StrategyStats, commit: bool = True) -> None:
-        self._conn.execute(
-            """
-            INSERT INTO strategy_stats (
-                task_type, strategy_name, runs, successes, improvements, failures,
-                ema_efficiency, avg_tokens, avg_iterations, status, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(task_type, strategy_name) DO UPDATE SET
-                runs = excluded.runs,
-                successes = excluded.successes,
-                improvements = excluded.improvements,
-                failures = excluded.failures,
-                ema_efficiency = excluded.ema_efficiency,
-                avg_tokens = excluded.avg_tokens,
-                avg_iterations = excluded.avg_iterations,
-                status = excluded.status,
-                updated_at = excluded.updated_at
-            """,
-            (
-                stats.task_type,
-                stats.strategy_name,
-                stats.runs,
-                stats.successes,
-                stats.improvements,
-                stats.failures,
-                stats.ema_efficiency,
-                stats.avg_tokens,
-                stats.avg_iterations,
-                stats.status.value,
-                stats.updated_at,
-            ),
-        )
-        if commit:
-            self._conn.commit()
+        try:
+            self._conn.execute(
+                """
+                INSERT INTO strategy_stats (
+                    task_type, strategy_name, runs, successes, improvements, failures,
+                    ema_efficiency, avg_tokens, avg_iterations, status, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(task_type, strategy_name) DO UPDATE SET
+                    runs = excluded.runs,
+                    successes = excluded.successes,
+                    improvements = excluded.improvements,
+                    failures = excluded.failures,
+                    ema_efficiency = excluded.ema_efficiency,
+                    avg_tokens = excluded.avg_tokens,
+                    avg_iterations = excluded.avg_iterations,
+                    status = excluded.status,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    stats.task_type,
+                    stats.strategy_name,
+                    stats.runs,
+                    stats.successes,
+                    stats.improvements,
+                    stats.failures,
+                    stats.ema_efficiency,
+                    stats.avg_tokens,
+                    stats.avg_iterations,
+                    stats.status.value,
+                    stats.updated_at,
+                ),
+            )
+            if commit:
+                self._conn.commit()
+        except Exception:
+            if commit:
+                self._conn.rollback()
+            raise
 
     def list_strategy_stats(self, task_type: Optional[str] = None) -> List[StrategyStats]:
         if task_type:
@@ -516,46 +553,51 @@ class MemoryStore:
         return self._row_to_lesson(row) if row else None
 
     def upsert_lesson(self, lesson: Lesson, commit: bool = True) -> None:
-        self._conn.execute(
-            """
-            INSERT INTO lessons (
-                lesson_id, scope, task_type, error_category, strategy_name,
-                rule_text, confidence, evidence_count, positive_count,
-                negative_count, status, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(lesson_id) DO UPDATE SET
-                rule_text = excluded.rule_text,
-                confidence = excluded.confidence,
-                evidence_count = excluded.evidence_count,
-                positive_count = excluded.positive_count,
-                negative_count = excluded.negative_count,
-                status = excluded.status,
-                updated_at = excluded.updated_at
-            """,
-            (
-                lesson.lesson_id,
-                lesson.scope,
-                lesson.task_type,
-                lesson.error_category.value,
-                lesson.strategy_name,
-                lesson.rule_text,
-                lesson.confidence,
-                lesson.evidence_count,
-                lesson.positive_count,
-                lesson.negative_count,
-                lesson.status.value,
-                lesson.updated_at,
-            ),
-        )
-        if self._has_fts5:
-            self._conn.execute("DELETE FROM lessons_fts WHERE lesson_id = ?", (lesson.lesson_id,))
-            text = f"{lesson.task_type} {lesson.strategy_name} {lesson.error_category.value} {lesson.rule_text}"
+        try:
             self._conn.execute(
-                "INSERT INTO lessons_fts (lesson_id, search_text) VALUES (?, ?)",
-                (lesson.lesson_id, text),
+                """
+                INSERT INTO lessons (
+                    lesson_id, scope, task_type, error_category, strategy_name,
+                    rule_text, confidence, evidence_count, positive_count,
+                    negative_count, status, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(lesson_id) DO UPDATE SET
+                    rule_text = excluded.rule_text,
+                    confidence = excluded.confidence,
+                    evidence_count = excluded.evidence_count,
+                    positive_count = excluded.positive_count,
+                    negative_count = excluded.negative_count,
+                    status = excluded.status,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    lesson.lesson_id,
+                    lesson.scope,
+                    lesson.task_type,
+                    lesson.error_category.value,
+                    lesson.strategy_name,
+                    lesson.rule_text,
+                    lesson.confidence,
+                    lesson.evidence_count,
+                    lesson.positive_count,
+                    lesson.negative_count,
+                    lesson.status.value,
+                    lesson.updated_at,
+                ),
             )
-        if commit:
-            self._conn.commit()
+            if self._has_fts5:
+                self._conn.execute("DELETE FROM lessons_fts WHERE lesson_id = ?", (lesson.lesson_id,))
+                text = f"{lesson.task_type} {lesson.strategy_name} {lesson.error_category.value} {lesson.rule_text}"
+                self._conn.execute(
+                    "INSERT INTO lessons_fts (lesson_id, search_text) VALUES (?, ?)",
+                    (lesson.lesson_id, text),
+                )
+            if commit:
+                self._conn.commit()
+        except Exception:
+            if commit:
+                self._conn.rollback()
+            raise
 
     def list_lessons(self, task_type: Optional[str] = None, limit: int = 200) -> List[Lesson]:
         if task_type:
@@ -637,30 +679,34 @@ class MemoryStore:
         ]
 
     def save_gate_record(self, rec: ExperimentGateRecord, challenge_code: Optional[str] = None) -> None:
-        self._conn.execute(
-            """
-            INSERT INTO experiment_gates (
-                gate_id, competition, specialist_id, metric_before, metric_after,
-                metric_gain, verdict, approval_status, submission_file, reason,
-                created_at, challenge_code
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                rec.gate_id,
-                rec.competition,
-                rec.specialist_id,
-                rec.metric_before,
-                rec.metric_after,
-                rec.metric_gain,
-                rec.verdict.value,
-                rec.approval_status.value,
-                rec.submission_file,
-                rec.reason,
-                rec.created_at,
-                challenge_code,
-            ),
-        )
-        self._conn.commit()
+        try:
+            self._conn.execute(
+                """
+                INSERT INTO experiment_gates (
+                    gate_id, competition, specialist_id, metric_before, metric_after,
+                    metric_gain, verdict, approval_status, submission_file, reason,
+                    created_at, challenge_code
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    rec.gate_id,
+                    rec.competition,
+                    rec.specialist_id,
+                    rec.metric_before,
+                    rec.metric_after,
+                    rec.metric_gain,
+                    rec.verdict.value,
+                    rec.approval_status.value,
+                    rec.submission_file,
+                    rec.reason,
+                    rec.created_at,
+                    challenge_code,
+                ),
+            )
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
 
     def get_gate_record(self, gate_id: str) -> Optional[ExperimentGateRecord]:
         row = self._conn.execute(
@@ -682,16 +728,21 @@ class MemoryStore:
         approved_by: Optional[str] = None,
         commit: bool = True,
     ) -> Optional[ExperimentGateRecord]:
-        self._conn.execute(
-            """
-            UPDATE experiment_gates
-            SET approval_status = ?, approved_at = ?, approved_by = ?
-            WHERE gate_id = ?
-            """,
-            (status.value, approved_at, approved_by, gate_id),
-        )
-        if commit:
-            self._conn.commit()
+        try:
+            self._conn.execute(
+                """
+                UPDATE experiment_gates
+                SET approval_status = ?, approved_at = ?, approved_by = ?
+                WHERE gate_id = ?
+                """,
+                (status.value, approved_at, approved_by, gate_id),
+            )
+            if commit:
+                self._conn.commit()
+        except Exception:
+            if commit:
+                self._conn.rollback()
+            raise
         return self.get_gate_record(gate_id)
 
     def list_gate_records(self, competition: Optional[str] = None, limit: int = 100) -> List[ExperimentGateRecord]:
@@ -752,20 +803,25 @@ class MemoryStore:
         )
 
     def upsert_router_weight(self, rw: RouterWeight, commit: bool = True) -> None:
-        self._conn.execute(
-            """
-            INSERT INTO router_weights (modality, specialist_id, weight, runs, wins, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(modality, specialist_id) DO UPDATE SET
-                weight = excluded.weight,
-                runs = excluded.runs,
-                wins = excluded.wins,
-                updated_at = excluded.updated_at
-            """,
-            (rw.modality.value, rw.specialist_id, rw.weight, rw.runs, rw.wins, rw.updated_at),
-        )
-        if commit:
-            self._conn.commit()
+        try:
+            self._conn.execute(
+                """
+                INSERT INTO router_weights (modality, specialist_id, weight, runs, wins, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(modality, specialist_id) DO UPDATE SET
+                    weight = excluded.weight,
+                    runs = excluded.runs,
+                    wins = excluded.wins,
+                    updated_at = excluded.updated_at
+                """,
+                (rw.modality.value, rw.specialist_id, rw.weight, rw.runs, rw.wins, rw.updated_at),
+            )
+            if commit:
+                self._conn.commit()
+        except Exception:
+            if commit:
+                self._conn.rollback()
+            raise
 
     def list_router_weights(self, modality: Optional[TaskModality] = None) -> List[RouterWeight]:
         if modality:

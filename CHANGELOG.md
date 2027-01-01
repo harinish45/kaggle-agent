@@ -3,6 +3,18 @@
 All notable changes to this project will be documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.5.5] - 2027-01-01
+
+### Fixed
+- **Item 6 / R9 / 2.1b (`compaction.py`):** In `_dedupe`, evicted earlier duplicates in place and appended protected latest `user`/`assistant` (and `PINNED`) turns at their original positions instead of relocating them to earlier slots, and kept protected latest turns even when their stripped content matches an earlier `PINNED` message.
+- **R1 (`audit.py`):** Seeded `prev_count` from actual non-empty line count when appending to a pre-v0.5.4 log without an `.anchor` file so upgraded logs stay valid under `verify-audit`.
+- **R2 (`audit.py`):** Failed closed on corrupt/malformed `.anchor` files in both `verify_chain()` and `emit()`, validated anchor schema, and wrote `.anchor` atomically via temp file + `fsync` + `os.replace`.
+- **R3 (`store.py`):** Gated FTS5 backfill behind `COUNT(*)` / `NULL LIMIT 1` checks and materialized valid IDs in a `TEMP TABLE` inside `BEGIN IMMEDIATE`, eliminating the quadratic `CORRELATED SCALAR SUBQUERY` scan on every DB open and preventing concurrent double-backfills.
+- **R4 / R5 (`self_improve.py`):** Added collision-checked backward-compatible lookup for legacy v0.5.3 `:`-joined lesson IDs on both idempotency replay and new episode recording so upgrades never crash or orphan accumulated evidence.
+- **R6 (`audit.py`):** Extended PEM private-key redaction regex across the full key body up to the `-----END ... PRIVATE KEY-----` marker (or end of string).
+- **R7 (`audit.py`):** Matched short secret tokens (`pwd`, `pass`, `auth`, `cvv`, `pin`, `ssn`, `signature`) on word boundaries so benign audit keys (`author`, `pinned`, `passenger_count`, `mapping`, `bypass`, `shipping`) keep their values.
+- **R8 (`store.py`):** Wrapped `save_episode`, `upsert_strategy_stats`, `upsert_lesson`, `save_gate_record`, `set_gate_approval`, and `upsert_router_weight` with `commit`-aware rollback on exception so failed direct writes never leave an open transaction.
+
 ## [0.5.4] - 2027-01-01
 
 ### Fixed

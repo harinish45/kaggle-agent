@@ -462,6 +462,161 @@ class TestReviewRegressions(unittest.TestCase):
             sub_lat.write_bytes(b"id,target\n1,caf\xe9\n2,0.5\n")
             self.assertTrue(validate_submission(sub_lat, test_p, "id", "target")["valid"])
 
+    def test_v055_r1_through_r9_regressions(self) -> None:
+        import hashlib
+        import sqlite3
+        import time
+        from kaggle_agent.l1_persistence.audit import _redact
+        from kaggle_agent.l3_strategy.compaction import compact_messages
+        from kaggle_agent.l4_model.messages import ContextMessage, Priority
+
+        est = ConservativeEstimator()
+
+        # Item 6 / R9: _dedupe keeps latest protected user turn at its own position
+        r_dup_end = compact_messages(
+            [
+                ContextMessage(id="u1", role="user", content="continue", turn_index=0),
+                ContextMessage(id="a1", role="assistant", content="filler " * 3000, turn_index=1),
+                ContextMessage(id="u2", role="user", content="continue", turn_index=2),
+            ],
+            input_budget=600,
+            count_fn=est.count,
+        )
+        self.assertEqual(r_dup_end.messages[-1].role, "user")
+        r_fuzz = compact_messages(
+            [
+                ContextMessage(id="m9", role="user", content="\u3000", turn_index=9),
+                ContextMessage(id="m10", role="user", content="go on", turn_index=10),
+                ContextMessage(id="m12", role="assistant", content="go on", turn_index=12),
+                ContextMessage(id="u_last", role="user", content="\t\n ", turn_index=13),
+                ContextMessage(id="a_last", role="assistant", content="x" * 9000, turn_index=14),
+            ],
+            input_budget=500,
+            count_fn=est.count,
+        )
+        self.assertTrue(any(m.id == "u_last" for m in r_fuzz.messages))
+        # 2.1b: protected latest turn matching a PINNED whitespace turn is kept without altering PINNED
+        r_pin_dup = compact_messages(
+            [
+                ContextMessage(id="m1", role="user", content="\n\n\n", priority=Priority.PINNED, pinned=True, turn_index=0),
+                ContextMessage(id="m2", role="assistant", content="x" * 3000, turn_index=1),
+                ContextMessage(id="u_last", role="user", content="\n", turn_index=2),
+            ],
+            input_budget=400,
+            count_fn=est.count,
+        )
+        self.assertIn("m1", [m.id for m in r_pin_dup.messages])
+        self.assertIn("u_last", [m.id for m in r_pin_dup.messages])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # R1: legacy log without .anchor stays valid after first v0.5.5 emit
+            leg_path = Path(tmp) / "legacy.jsonl"
+            al_leg = AuditLogger(leg_path, clock=FixedClock())
+            for i in range(4):
+                al_leg.emit("e", "s", {"i": i})
+            al_leg._anchor_path.unlink()
+            self.assertTrue(al_leg.verify_chain()["valid"])
+            al_leg.emit("after_upgrade", "s", {"x": 1})
+            v_leg = al_leg.verify_chain()
+            self.assertTrue(v_leg["valid"])
+            self.assertEqual(v_leg["events"], 5)
+
+            # R2: corrupt .anchor fails closed on verify and emit
+            al_corrupt = AuditLogger(Path(tmp) / "corrupt.jsonl", clock=FixedClock())
+            for i in range(3):
+                al_corrupt.emit("e", "s", {"i": i})
+            al_corrupt._anchor_path.write_text("{not json", encoding="utf-8")
+            self.assertFalse(al_corrupt.verify_chain()["valid"])
+            with self.assertRaises(RuntimeError):
+                al_corrupt.emit("blocked", "s", {"i": 4})
+            al_corrupt._path.unlink()
+            self.assertFalse(al_corrupt.verify_chain()["valid"])
+
+            # R6: full PEM body redacted under benign key
+            pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA7secretbody99\n-----END RSA PRIVATE KEY-----"
+            self.assertNotIn("secretbody99", json.dumps(_redact({"cert": pem})))
+
+            # R7: benign fields preserved; required short secret keys redacted
+            benign = {"author": "jane", "pinned": "yes", "passenger_count": "5", "mapping": "a->b", "bypass": "off", "shipping": "free"}
+            red_b = _redact(benign)
+            for k, v in benign.items():
+                self.assertEqual(red_b[k], v)
+            for k in ("pwd", "pass", "auth", "cvv", "pin", "ssn", "signature"):
+                self.assertEqual(_redact({k: "hunter2"})[k], "[REDACTED]")
+
+            # R3: 3k-episode DB reopens fast without O(N*M) scan
+            fts_db = Path(tmp) / "fts3k.sqlite3"
+            with MemoryStore(fts_db) as st:
+                st._conn.executemany(
+                    "INSERT INTO episodes VALUES (" + ",".join("?" * 19) + ")",
+                    [
+                        (f"e{i}", "c", "t", "s", "d", "x", "h", "auc", "MAXIMIZE", None, None, None, 1, 1, "SUCCEEDED", "NONE", "", None, "now")
+                        for i in range(3000)
+                    ],
+                )
+                st._conn.commit()
+            with MemoryStore(fts_db):
+                pass
+            t0 = time.monotonic()
+            with MemoryStore(fts_db):
+                pass
+            self.assertLess(time.monotonic() - t0, 1.0)
+
+            # R4 & R5: v0.5.3 DB with legacy ':' lesson ID deduplicates replay & extends accumulated evidence
+            legacy_id = "ls_" + hashlib.sha256(b"t:s:NONE:POS").hexdigest()[:12]
+            v53_db = Path(tmp) / "v53.sqlite3"
+            conn = sqlite3.connect(v53_db)
+            conn.executescript(
+                """
+                CREATE TABLE episodes (episode_id TEXT PRIMARY KEY, competition TEXT NOT NULL, task_type TEXT NOT NULL, strategy_name TEXT NOT NULL,
+                    task_description TEXT NOT NULL, code_summary TEXT NOT NULL, code_hash TEXT NOT NULL, metric_name TEXT NOT NULL,
+                    metric_direction TEXT NOT NULL, metric_before REAL, metric_after REAL, metric_std REAL,
+                    tokens_used INTEGER NOT NULL, iterations_to_pass INTEGER NOT NULL, outcome TEXT NOT NULL, error_category TEXT NOT NULL,
+                    error_message TEXT NOT NULL, idempotency_key TEXT, created_at TEXT NOT NULL);
+                CREATE TABLE lessons (lesson_id TEXT PRIMARY KEY, scope TEXT NOT NULL, task_type TEXT NOT NULL, error_category TEXT NOT NULL,
+                    strategy_name TEXT NOT NULL, rule_text TEXT NOT NULL, confidence REAL NOT NULL, evidence_count INTEGER NOT NULL,
+                    positive_count INTEGER NOT NULL, negative_count INTEGER NOT NULL, status TEXT NOT NULL, updated_at TEXT NOT NULL);
+                CREATE TABLE strategy_stats (task_type TEXT NOT NULL, strategy_name TEXT NOT NULL, runs INTEGER NOT NULL, successes INTEGER NOT NULL,
+                    improvements INTEGER NOT NULL, failures INTEGER NOT NULL, ema_efficiency REAL NOT NULL, avg_tokens REAL NOT NULL,
+                    avg_iterations REAL NOT NULL, status TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (task_type, strategy_name));
+                PRAGMA user_version = 2;
+                """
+            )
+            conn.execute("INSERT INTO episodes VALUES ('ep_old','c','t','s','d','x','h','auc','MAXIMIZE',NULL,NULL,NULL,100,1,'SUCCEEDED','NONE','','run-42','2026-12-01T00:00:00Z')")
+            conn.execute("INSERT INTO lessons VALUES (?, 'global','t','NONE','s','legacy rule',0.6,3,3,0,'CANDIDATE','2026-12-01T00:00:00Z')", (legacy_id,))
+            conn.execute("INSERT INTO strategy_stats VALUES ('t','s',3,3,0,0,0.5,100.0,1.0,'CANDIDATE','2026-12-01T00:00:00Z')")
+            conn.commit()
+            conn.close()
+
+            with MemoryStore(v53_db) as st:
+                eng = SelfImprovementEngine(AgentConfig(), st, clock=FixedClock())
+                rep = eng.record_episode(
+                    competition="c", task_type="t", strategy_name="s", task_description="d", code_summary="x",
+                    metric_name="auc", metric_direction=MetricDirection.MAXIMIZE, outcome=Outcome.SUCCEEDED,
+                    tokens_used=5, idempotency_key="run-42",
+                )
+                self.assertTrue(rep.deduplicated)
+                self.assertEqual(rep.episode.episode_id, "ep_old")
+                nxt = eng.record_episode(
+                    competition="c", task_type="t", strategy_name="s", task_description="d", code_summary="x",
+                    metric_name="auc", metric_direction=MetricDirection.MAXIMIZE, outcome=Outcome.SUCCEEDED,
+                    tokens_used=5,
+                )
+                self.assertEqual(st.count_lessons(), 1)
+                self.assertEqual((nxt.lesson.lesson_id, nxt.lesson.evidence_count), (legacy_id, 4))
+
+            # R8: failed direct save_episode rolls back so next atomic() works
+            sib_db = Path(tmp) / "sib.sqlite3"
+            with MemoryStore(sib_db) as st:
+                ep1 = Episode("e1", "c", "t", "s", "d", "x", "h", "auc", MetricDirection.MAXIMIZE, None, None, 10, 1, Outcome.SUCCEEDED, ErrorCategory.NONE, "", "now")
+                ep2 = Episode("e2", "c", "t", "s", "d", "x", "h", "auc", MetricDirection.MAXIMIZE, None, None, 10, 1, Outcome.SUCCEEDED, ErrorCategory.NONE, "", "now")
+                st.save_episode(ep1, idempotency_key="K")
+                with self.assertRaises(sqlite3.IntegrityError):
+                    st.save_episode(ep2, idempotency_key="K")
+                self.assertFalse(st._conn.in_transaction)
+                with st.atomic():
+                    pass
+
 
 if __name__ == "__main__":
     unittest.main()
