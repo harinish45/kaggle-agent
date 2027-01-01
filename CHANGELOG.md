@@ -3,6 +3,20 @@
 All notable changes to this project will be documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.5.3] - 2027-01-01
+
+### Fixed
+- **M1:** Propagated `min_delta=1e-4` default to `MetaOrchestrator.propose_gate` and CLI `--min-delta`.
+- **M2:** Redacted non-numeric containers (`dict`/`list`) and `bytes` under sensitive keys while allowing benign `strategy_key`/`dict_key`.
+- **M3:** Replaced heuristic `avail_tok * 2.0` head-clip with exact binary search using `count_fn` so CJK and numeric dumps clip cleanly instead of rejecting.
+- **#2:** Rejected contradictory `IMPROVED`/`REGRESSED` outcomes whose signed gain disagrees with metric direction.
+- **#3:** Guarded empty/whitespace messages in `_summarize_consecutive_low` (no `IndexError`).
+- **#4:** Hardened `validate-submission` against `NA`, `N/A`, `Infinity`, `-Infinity`, and `1e999`.
+- **#5:** Quoted sanitized tokens in SQLite FTS5 queries so hyphens/commas never trigger `OperationalError`.
+- **#6:** Removed `assert` on idempotency replay; fetched stats/lesson using existing episode metadata and raised `RuntimeError` if missing.
+- **#7:** Returned `errorCategory: "NONE"` when `run` exits `0`.
+- **#8 / N14:** Probed full CSV in 64 KB chunks so late non-UTF-8 bytes fall back cleanly to `latin-1`.
+
 ## [0.5.2] - 2027-01-01
 
 ### Fixed

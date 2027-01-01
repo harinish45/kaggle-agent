@@ -358,7 +358,10 @@ class MemoryStore:
     ) -> List[Episode]:
         if not self._has_fts5 or not query.strip():
             return []
-        safe_q = " OR ".join(tok for tok in query.replace('"', " ").split() if len(tok) > 1)
+        import re as _re
+
+        tokens = [t for t in _re.findall(r"[A-Za-z0-9_]+", query) if len(t) > 1]
+        safe_q = " OR ".join(f'"{t}"' for t in tokens)
         if not safe_q:
             return []
         try:

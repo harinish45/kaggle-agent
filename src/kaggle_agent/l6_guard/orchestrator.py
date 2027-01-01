@@ -121,7 +121,7 @@ class MetaOrchestrator:
         metric_before: float,
         metric_after: float,
         direction: MetricDirection = MetricDirection.MAXIMIZE,
-        min_delta: float = 0.0,
+        min_delta: float = 1e-4,
         leakage_detected: bool = False,
         submission_file: str = "./submission.csv",
         session_id: str = "default",

@@ -293,6 +293,97 @@ class TestReviewRegressions(unittest.TestCase):
         self.assertEqual(categorize_error("Found array with 0 sample(s)"), ErrorCategory.SHAPE)
         self.assertEqual(categorize_error("shapes (10,3) and (4,2) not aligned"), ErrorCategory.SHAPE)
 
+    def test_v053_m1_m2_m3_empty_msg_contradiction_fts_punct_latin1(self) -> None:
+        from kaggle_agent.l3_strategy.compaction import compact_messages
+        from kaggle_agent.l4_model.messages import ContextMessage, Priority
+
+        # #3: empty message never raises IndexError during summarization
+        est = ConservativeEstimator()
+        msgs_empty = [
+            ContextMessage(id="sys", role="system", content="Rules", priority=Priority.PINNED, pinned=True),
+            ContextMessage(id="e1", role="user", content="", priority=Priority.LOW, turn_index=1),
+            ContextMessage(id="e2", role="user", content="   ", priority=Priority.LOW, turn_index=2),
+            ContextMessage(id="e3", role="user", content="filler " * 80, priority=Priority.LOW, turn_index=3),
+            ContextMessage(id="u_last", role="user", content="Final question", priority=Priority.NORMAL, turn_index=4),
+        ]
+        res_empty = compact_messages(msgs_empty, input_budget=80, count_fn=est.count)
+        self.assertIn("u_last", [m.id for m in res_empty.messages])
+
+        # M3: CJK oversized latest turn clips cleanly with binary search instead of rejecting
+        cjk_msgs = [
+            ContextMessage(id="sys", role="system", content="Rules", priority=Priority.PINNED, pinned=True),
+            ContextMessage(id="cjk", role="user", content="你好世界测试" * 200, priority=Priority.NORMAL, turn_index=1),
+        ]
+        cjk_res = compact_messages(cjk_msgs, input_budget=180, count_fn=est.count)
+        self.assertTrue(cjk_res.fits_budget)
+        self.assertIn("cjk", [m.id for m in cjk_res.messages])
+
+        # M2: container & bytes under secret keys redacted; benign strategy_key preserved
+        with tempfile.TemporaryDirectory() as tmp:
+            aud = AuditLogger(Path(tmp) / "audit.jsonl", clock=FixedClock())
+            ev = aud.emit(
+                "evt", "s1",
+                {
+                    "api_key": {"v": "DICT_SECRET"},
+                    "tokens": ["AT-1", "AT-2"],
+                    "raw_bytes": b"sk-1234567890abcdef",
+                    "strategy_key": "lgbm_v1",
+                },
+            )
+            self.assertEqual(ev["details"]["api_key"], "[REDACTED]")
+            self.assertEqual(ev["details"]["tokens"], "[REDACTED]")
+            self.assertNotIn("sk-1234567890abcdef", ev["details"]["raw_bytes"])
+            self.assertEqual(ev["details"]["strategy_key"], "lgbm_v1")
+
+            # #8: late non-UTF-8 byte falls back cleanly
+            late = Path(tmp) / "late.csv"
+            late.write_bytes(b"id,name\n" + (b"1,ascii\n" * 2000) + b"2,Andr\xe9\n")
+            prof = profile_csv(late)
+            self.assertEqual(prof.encoding, "latin-1")
+
+            # #4: NA / Infinity / 1e999 rejected
+            test_p = Path(tmp) / "test.csv"
+            test_p.write_text("id,x\n1,1\n2,2\n3,3\n", encoding="utf-8")
+            sub_p = Path(tmp) / "sub.csv"
+            sub_p.write_text("id,target\n1,NA\n2,Infinity\n3,1e999\n", encoding="utf-8")
+            v = validate_submission(sub_p, test_p, "id", "target")
+            self.assertFalse(v["valid"])
+            self.assertEqual(v["nullCount"], 3)
+
+            # #2 + #5 + #6: contradiction rejected, FTS punctuation safe, idempotency safe across different strategy
+            db = Path(tmp) / "mem.sqlite3"
+            with MemoryStore(db) as store:
+                eng = SelfImprovementEngine(AgentConfig(db_path=str(db)), store, clock=FixedClock())
+                with self.assertRaises(ValueError):
+                    eng.record_episode(
+                        competition="glass-2026", task_type="fe", strategy_name="bad",
+                        task_description="oxide", code_summary="s", metric_name="acc",
+                        metric_direction=MetricDirection.MAXIMIZE, metric_before=0.9, metric_after=0.1,
+                        outcome=Outcome.IMPROVED, tokens_used=100,
+                    )
+                r1 = eng.record_episode(
+                    competition="glass-2026", task_type="fe", strategy_name="s1",
+                    task_description="glass-2026 oxide ratio", code_summary="oxide ratio",
+                    metric_name="acc", metric_direction=MetricDirection.MAXIMIZE,
+                    metric_before=0.7, metric_after=0.8, outcome=Outcome.IMPROVED, tokens_used=100,
+                    idempotency_key="k1",
+                )
+                r2 = eng.record_episode(
+                    competition="glass-2026", task_type="fe", strategy_name="different_strategy",
+                    task_description="other", code_summary="other",
+                    metric_name="acc", metric_direction=MetricDirection.MAXIMIZE,
+                    metric_before=0.7, metric_after=0.8, outcome=Outcome.IMPROVED, tokens_used=100,
+                    idempotency_key="k1",
+                )
+                self.assertTrue(r2.deduplicated)
+                self.assertEqual(r1.episode.episode_id, r2.episode.episode_id)
+                self.assertEqual(len(store.search_episodes_fts("glass-2026 oxide, ratio")), 1)
+
+                # M1: propose_gate default min_delta rejects 1e-5 noise
+                orch = MetaOrchestrator(AgentConfig(db_path=str(db)), store, clock=FixedClock())
+                g = orch.propose_gate(competition="c", specialist_id="mlevolve", metric_before=0.80000, metric_after=0.80001)
+                self.assertEqual(g.verdict.value, "REVERT")
+
 
 if __name__ == "__main__":
     unittest.main()

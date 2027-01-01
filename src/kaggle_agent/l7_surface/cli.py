@@ -270,7 +270,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_gate.add_argument("--metric-before", type=float, required=True)
     p_gate.add_argument("--metric-after", type=float, required=True)
     p_gate.add_argument("--direction", choices=["maximize", "minimize"], default="maximize")
-    p_gate.add_argument("--min-delta", type=float, default=0.0)
+    p_gate.add_argument("--min-delta", type=float, default=1e-4)
     p_gate.add_argument("--leakage", action="store_true")
     p_gate.add_argument("--submission-file", default="./submission.csv")
 
@@ -425,7 +425,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                                 break
                         except json.JSONDecodeError:
                             continue
-                err_cat = categorize_error(proc.stderr, exit_code=proc.returncode)
+                err_cat = (
+                    categorize_error(proc.stderr, exit_code=proc.returncode)
+                    if proc.returncode != 0
+                    else categorize_error("")
+                )
                 _emit_json(
                     {
                         "exitCode": proc.returncode,

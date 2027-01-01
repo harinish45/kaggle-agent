@@ -106,6 +106,17 @@ class SelfImprovementEngine:
             raise ValueError(
                 f"outcome={outcome.value} requires both metric_before and metric_after"
             )
+        if metric_before is not None and metric_after is not None:
+            raw_delta = metric_after - metric_before
+            signed_gain = raw_delta if metric_direction == MetricDirection.MAXIMIZE else -raw_delta
+            if outcome == Outcome.IMPROVED and signed_gain <= 0.0:
+                raise ValueError(
+                    f"Contradictory outcome IMPROVED with non-positive gain ({signed_gain:+.6f})."
+                )
+            if outcome == Outcome.REGRESSED and signed_gain >= 0.0:
+                raise ValueError(
+                    f"Contradictory outcome REGRESSED with non-negative gain ({signed_gain:+.6f})."
+                )
 
         now_iso = self._clock.now_iso()
         code_hash = hashlib.sha256(code_summary.encode("utf-8")).hexdigest()[:16]
@@ -124,9 +135,15 @@ class SelfImprovementEngine:
             if idempotency_key:
                 existing_ep = self._store.get_episode_by_idempotency_key(idempotency_key)
                 if existing_ep is not None:
-                    stats = self._store.get_strategy_stats(task_type, strategy_name)
-                    lesson = self._store.get_lesson(lesson_id)
-                    assert stats is not None and lesson is not None
+                    stats = self._store.get_strategy_stats(
+                        existing_ep.task_type, existing_ep.strategy_name
+                    )
+                    pol = "POS" if existing_ep.outcome in (Outcome.IMPROVED, Outcome.SUCCEEDED) else "NEG"
+                    lk = f"{existing_ep.task_type}:{existing_ep.strategy_name}:{existing_ep.error_category.value}:{pol}"
+                    lid = f"ls_{hashlib.sha256(lk.encode('utf-8')).hexdigest()[:12]}"
+                    lesson = self._store.get_lesson(lid)
+                    if stats is None or lesson is None:
+                        raise RuntimeError(f"Incomplete state for idempotency_key={idempotency_key}")
                     return RecordOutcomeResult(
                         episode=existing_ep,
                         lesson=lesson,

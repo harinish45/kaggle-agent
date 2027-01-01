@@ -36,8 +36,13 @@ _SECRET_VALUE_PATTERNS: Tuple[re.Pattern[str], ...] = (
 )
 
 
+_BENIGN_KEYS = frozenset({"strategy_key", "dict_key", "lesson_key", "cache_key", "sort_key"})
+
+
 def _is_secret_key(key: str) -> bool:
     normalized = _CAMEL_RE.sub("_", key).lower()
+    if normalized in _BENIGN_KEYS:
+        return False
     return any(tok in normalized for tok in _SECRET_KEY_TOKENS)
 
 
@@ -49,11 +54,13 @@ def _scrub_string(value: str) -> str:
 
 
 def _redact(obj: Any) -> Any:
-    """Type-aware recursive redaction: redact secret strings/nested keys, preserve numbers (N17)."""
+    """Type-aware recursive redaction: redact secret strings/containers/bytes, preserve numbers/bools."""
+    if isinstance(obj, bytes):
+        return _scrub_string(obj.decode("utf-8", errors="replace"))
     if isinstance(obj, dict):
         out: Dict[str, Any] = {}
         for k, v in obj.items():
-            if _is_secret_key(str(k)) and isinstance(v, str):
+            if _is_secret_key(str(k)) and v is not None and not isinstance(v, (int, float, bool)):
                 out[k] = "[REDACTED]"
             else:
                 out[k] = _redact(v)

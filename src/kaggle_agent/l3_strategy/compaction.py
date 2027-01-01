@@ -148,7 +148,10 @@ def _summarize_consecutive_low(
         if len(run) <= 1:
             out.extend(run)
         else:
-            bullets = [f"- ({m.role}) {m.content.strip().splitlines()[0][:100]}" for m in run[:8]]
+            bullets = [
+                f"- ({m.role}) {(m.content.strip().splitlines()[0][:100] if m.content.strip() else '<empty>')}"
+                for m in run[:8]
+            ]
             if len(run) > 8:
                 bullets.append(f"- ... ({len(run) - 8} more omitted)")
             out.append(
@@ -321,9 +324,18 @@ def compact_messages(
                 this_tok = _msg_tokens(msg, count_fn)
                 avail_tok = max(0, input_budget - (other_tokens - this_tok) - 8)
                 if avail_tok >= 16 and this_tok > avail_tok:
-                    # Head-clip conservatively so the leading instruction survives.
-                    approx_chars = max(32, int(avail_tok * 2.0))
-                    clipped = f"{msg.content[:approx_chars]}\n{MARKER_SUMMARY} head-clipped {len(msg.content) - approx_chars} chars"
+                    # M3: Binary-search exact clip length with real count_fn (works for CJK & numeric!).
+                    lo, hi = 1, len(msg.content)
+                    best = 1
+                    while lo <= hi:
+                        mid = (lo + hi) // 2
+                        cand = f"{msg.content[:mid]}\n{MARKER_SUMMARY} head-clipped {len(msg.content) - mid} chars"
+                        if count_fn(cand) + 4 <= avail_tok:
+                            best = mid
+                            lo = mid + 1
+                        else:
+                            hi = mid - 1
+                    clipped = f"{msg.content[:best]}\n{MARKER_SUMMARY} head-clipped {len(msg.content) - best} chars"
                     rebuilt.append(
                         ContextMessage(
                             id=msg.id,

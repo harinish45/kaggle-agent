@@ -75,8 +75,10 @@ def _try_float(value: str) -> Optional[float]:
 def _open_csv_with_fallback(path: Path):
     for enc in ("utf-8-sig", "latin-1"):
         try:
+            # Probe full file in chunks so a late non-UTF-8 byte falls back cleanly (#8 / N14).
             with path.open("r", encoding=enc, newline="") as probe:
-                probe.read(8192)
+                while probe.read(65536):
+                    pass
             return path.open("r", encoding=enc, newline=""), enc
         except UnicodeDecodeError:
             continue
@@ -216,13 +218,16 @@ def validate_submission(
         for row in sub_reader:
             sub_ids.append((row.get(id_column) or "").strip())
             val = (row.get(target_column) or "").strip()
-            if val == "" or val.lower() in {"nan", "null", "none", "inf", "-inf"}:
+            if val == "" or val.lower() in {"nan", "null", "none", "inf", "-inf", "infinity", "-infinity", "na", "n/a"}:
                 null_count += 1
                 continue
             if prob_bounds:
                 parsed = _try_float(val)
                 if parsed is None or not (0.0 <= parsed <= 1.0):
                     out_of_bounds += 1
+            elif val.lower() in {"1e999", "-1e999"}:
+                null_count += 1
+                continue
             if val in distribution or len(distribution) < 50:
                 distribution[val] = distribution.get(val, 0) + 1
             else:
