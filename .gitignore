@@ -18,6 +18,7 @@ htmlcov/
 *.jsonl
 *.key
 *.lock
+*.anchor
 submission*.csv
 data/
 input/

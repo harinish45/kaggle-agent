@@ -3,6 +3,18 @@
 All notable changes to this project will be documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.5.4] - 2027-01-01
+
+### Fixed
+- **P1 #1 (4.3 / 6.12):** Rejected non-finite `metric_before`/`metric_after`/`metric_std`/`signed_gain` (`NaN`, `±inf`) with `ValueError` and guarded `compute_episode_efficiency` against non-finite gains.
+- **P1 #2 (2.7):** Keyed compaction drop tracking by `(id, position)` so duplicate message IDs can never drop a `PINNED` message.
+- **P1 #3 (5.18):** Fail-closed in `approve_submission` when a `KEEP` gate has `NULL` `challenge_code`.
+- **P1 #4 (5.10):** Added file-locked external `.anchor` (`events`, `head_hash`) to detect audit log tail truncation, deletion, and full wipe.
+- **P2 (2.2b / 2.8 / 2.10):** Surrogate-safe hashing in `_content_hash`; protected latest user/assistant turn from `_dedupe`; required immediately preceding `assistant`/`tool` role in `_repair_orphan_tools`.
+- **P2 (3.3 / 3.10):** Backfilled FTS5 rows with `NULL` `search_text`; rolled back on `save_idea` exception.
+- **P2 (4.10 / 4.17 / 4.18):** JSON-encoded collision-free `lesson_key`; rejected `1e309`/`+inf`/`9e999` in non-prob `validate-submission`; reused encoding fallback in `validate_submission`.
+- **P2 (5.4 / 5.5 / 6.7):** Added `sk_live_`, `github_pat_`, `xox[bpa]-`, `AIza...`, PEM private-key value patterns and `pwd`/`pass`/`auth`/`cvv`/`pin`/`ssn`/`signature` key tokens; added `errors="replace"` in `run`.
+
 ## [0.5.3] - 2027-01-01
 
 ### Fixed

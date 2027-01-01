@@ -192,7 +192,8 @@ def validate_submission(
     if not test_p.is_file():
         raise FileNotFoundError(f"Test file not found: {test_p}")
 
-    with test_p.open("r", encoding="utf-8-sig", newline="") as tf:
+    test_handle, _ = _open_csv_with_fallback(test_p)
+    with test_handle as tf:
         test_reader = csv.DictReader(tf)
         test_fields = list(test_reader.fieldnames or [])
         if id_column not in test_fields:
@@ -204,7 +205,8 @@ def validate_submission(
     out_of_bounds = 0
     distribution: Dict[str, int] = {}
 
-    with sub_p.open("r", encoding="utf-8-sig", newline="") as sf:
+    sub_handle, _ = _open_csv_with_fallback(sub_p)
+    with sub_handle as sf:
         sub_reader = csv.DictReader(sf)
         sub_fields = list(sub_reader.fieldnames or [])
         if id_column not in sub_fields:
@@ -225,9 +227,14 @@ def validate_submission(
                 parsed = _try_float(val)
                 if parsed is None or not (0.0 <= parsed <= 1.0):
                     out_of_bounds += 1
-            elif val.lower() in {"1e999", "-1e999"}:
-                null_count += 1
-                continue
+            else:
+                try:
+                    fval = float(val)
+                    if not math.isfinite(fval):
+                        null_count += 1
+                        continue
+                except ValueError:
+                    pass  # Keep string class labels in non-probability mode.
             if val in distribution or len(distribution) < 50:
                 distribution[val] = distribution.get(val, 0) + 1
             else:

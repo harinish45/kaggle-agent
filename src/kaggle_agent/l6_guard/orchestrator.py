@@ -191,9 +191,10 @@ class MetaOrchestrator:
                 if existing.verdict != GateVerdict.KEEP:
                     raise ValueError(f"Cannot approve REVERTED gate '{gate_id}'")
                 expected = self._store.get_gate_challenge(gate_id)
-                if expected:
-                    if not confirm_code or not hmac.compare_digest(expected, confirm_code):
-                        raise ValueError("Missing or invalid confirmation challenge code (--confirm-code).")
+                if expected is None:
+                    raise ValueError(f"Gate '{gate_id}' has no challenge code; re-propose the gate.")
+                if not confirm_code or not hmac.compare_digest(expected, confirm_code):
+                    raise ValueError("Missing or invalid confirmation challenge code (--confirm-code).")
                 day_prefix = now_iso[:10]
                 used_today = self._store.count_approved_today(existing.competition, day_prefix)
                 if used_today >= self._daily_submission_limit:

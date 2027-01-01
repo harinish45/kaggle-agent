@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import math
 import uuid
 from dataclasses import dataclass
 from typing import List, Optional
@@ -100,6 +102,9 @@ class SelfImprovementEngine:
         """Atomically persist episode, separate positive/negative lessons, and update EMA stats."""
         if tokens_used < 0:
             raise ValueError("tokens_used cannot be negative")
+        for label, val in (("metric_before", metric_before), ("metric_after", metric_after), ("metric_std", metric_std)):
+            if val is not None and not math.isfinite(val):
+                raise ValueError(f"{label} must be finite, got {val!r}")
         if outcome in (Outcome.IMPROVED, Outcome.REGRESSED) and (
             metric_before is None or metric_after is None
         ):
@@ -109,6 +114,8 @@ class SelfImprovementEngine:
         if metric_before is not None and metric_after is not None:
             raw_delta = metric_after - metric_before
             signed_gain = raw_delta if metric_direction == MetricDirection.MAXIMIZE else -raw_delta
+            if not math.isfinite(signed_gain):
+                raise ValueError(f"Metric delta must be finite, got {signed_gain!r}")
             if outcome == Outcome.IMPROVED and signed_gain <= 0.0:
                 raise ValueError(
                     f"Contradictory outcome IMPROVED with non-positive gain ({signed_gain:+.6f})."
@@ -126,9 +133,9 @@ class SelfImprovementEngine:
             else ErrorCategory.NONE
         )
 
-        # Separate lesson keys by polarity so wins NEVER overwrite failure warnings (B12/S6).
+        # Separate lesson keys by polarity with collision-free JSON encoding (B12/S6/4.10).
         polarity = "POS" if outcome in (Outcome.IMPROVED, Outcome.SUCCEEDED) else "NEG"
-        lesson_key = f"{task_type}:{strategy_name}:{error_cat.value}:{polarity}"
+        lesson_key = json.dumps([task_type, strategy_name, error_cat.value, polarity])
         lesson_id = f"ls_{hashlib.sha256(lesson_key.encode('utf-8')).hexdigest()[:12]}"
 
         with self._store.atomic():
@@ -139,7 +146,7 @@ class SelfImprovementEngine:
                         existing_ep.task_type, existing_ep.strategy_name
                     )
                     pol = "POS" if existing_ep.outcome in (Outcome.IMPROVED, Outcome.SUCCEEDED) else "NEG"
-                    lk = f"{existing_ep.task_type}:{existing_ep.strategy_name}:{existing_ep.error_category.value}:{pol}"
+                    lk = json.dumps([existing_ep.task_type, existing_ep.strategy_name, existing_ep.error_category.value, pol])
                     lid = f"ls_{hashlib.sha256(lk.encode('utf-8')).hexdigest()[:12]}"
                     lesson = self._store.get_lesson(lid)
                     if stats is None or lesson is None:

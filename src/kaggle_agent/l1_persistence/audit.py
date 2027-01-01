@@ -10,7 +10,7 @@ import re
 import secrets
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Iterator, Tuple
+from typing import Any, Dict, Iterator, Optional, Tuple
 
 from kaggle_agent.l2_adapter.clock import Clock, SystemClock
 
@@ -22,15 +22,27 @@ _SECRET_KEY_TOKENS = (
     "key",
     "password",
     "passwd",
+    "pwd",
+    "pass",
+    "auth",
     "cookie",
     "authorization",
     "credential",
     "prompt",
+    "cvv",
+    "pin",
+    "ssn",
+    "signature",
 )
 _SECRET_VALUE_PATTERNS: Tuple[re.Pattern[str], ...] = (
     re.compile(r"\bsk-[A-Za-z0-9_\-]{10,}\b"),
+    re.compile(r"\bsk_live_[A-Za-z0-9_\-]{8,}\b"),
     re.compile(r"\bgh[pousr]_[A-Za-z0-9]{10,}\b"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{10,}\b"),
+    re.compile(r"\bxox[bpa]-[0-9A-Za-z\-]{8,}\b"),
+    re.compile(r"\bAIza[0-9A-Za-z\-_]{35}\b"),
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
     re.compile(r"(?i)\bbearer\s+[A-Za-z0-9\-._~+/]+=*"),
     re.compile(r"\beyJ[A-Za-z0-9_\-]+\.eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\b"),
 )
@@ -108,7 +120,22 @@ class AuditLogger:
         self._path = Path(path)
         self._lock_path = self._path.with_suffix(self._path.suffix + ".lock")
         self._key_path = self._path.with_suffix(self._path.suffix + ".key")
+        self._anchor_path = self._path.with_suffix(self._path.suffix + ".anchor")
         self._clock = clock or SystemClock()
+
+    def _read_anchor(self) -> Optional[Dict[str, Any]]:
+        if not self._anchor_path.is_file():
+            return None
+        try:
+            return json.loads(self._anchor_path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            return {"corrupt": True}
+
+    def _write_anchor(self, events: int, head_hash: str) -> None:
+        self._anchor_path.write_text(
+            json.dumps({"events": events, "head_hash": head_hash}, sort_keys=True),
+            encoding="utf-8",
+        )
 
     def _load_or_create_key(self) -> bytes:
         if self._key_path.is_file():
@@ -166,11 +193,20 @@ class AuditLogger:
             with self._path.open("a", encoding="utf-8") as handle:
                 handle.write(json.dumps(record, sort_keys=True) + "\n")
                 handle.flush()
+            # 5.10: Update external head anchor under the same lock to detect tail truncation/wipe.
+            anchor = self._read_anchor()
+            prev_count = int(anchor.get("events", 0)) if anchor and not anchor.get("corrupt") else 0
+            if chain_reset:
+                prev_count = 0
+            self._write_anchor(prev_count + 1, record["event_hash"])
             return record
 
     def verify_chain(self) -> Dict[str, Any]:
-        """Verify HMAC integrity and sequential prev_hash linkage across the audit log."""
+        """Verify HMAC integrity, linkage, and external head anchor against truncation/wipe."""
+        anchor = self._read_anchor()
         if not self._path.is_file():
+            if anchor and not anchor.get("corrupt") and int(anchor.get("events", 0)) > 0:
+                return {"valid": False, "events": 0, "reason": "Audit log deleted (anchor expects events)."}
             return {"valid": True, "events": 0, "reason": "No audit log yet."}
         if not self._key_path.is_file():
             return {"valid": False, "events": 0, "reason": "Missing audit HMAC key file."}
@@ -194,4 +230,11 @@ class AuditLogger:
                     return {"valid": False, "events": count, "failedLine": lineno, "reason": "HMAC mismatch (tampered record)."}
                 expected_prev = recorded_hash
                 count += 1
+        if anchor and not anchor.get("corrupt"):
+            if count != int(anchor.get("events", count)) or (count > 0 and expected_prev != anchor.get("head_hash")):
+                return {
+                    "valid": False,
+                    "events": count,
+                    "reason": "Tail truncation or wipe detected (anchor mismatch).",
+                }
         return {"valid": True, "events": count, "headHash": expected_prev}

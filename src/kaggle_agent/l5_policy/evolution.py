@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 from kaggle_agent.l4_model.config import EvolutionConfig
 from kaggle_agent.l4_model.memory import Episode, Outcome, StrategyStats, StrategyStatus
 
@@ -11,6 +13,8 @@ def compute_episode_efficiency(episode: Episode) -> float:
     token_k = max(episode.tokens_used / 1000.0, 0.1)
     retry_penalty = 1.0 / max(episode.iterations_to_pass, 1)
     gain = episode.metric_gain()
+    if not math.isfinite(gain):
+        return 0.0
 
     if episode.outcome == Outcome.IMPROVED:
         base = 1.0 + min(max(gain * 100.0, 0.0), 50.0)

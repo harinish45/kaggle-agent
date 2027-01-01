@@ -198,29 +198,29 @@ class MemoryStore:
                 );
                 """
             )
-            # N2: backfill any missing rows (handles v0.4 -> v0.5.0 -> v0.5.2 partial upgrades).
-            ep_fts_count = int(self._conn.execute("SELECT COUNT(*) FROM episodes_fts").fetchone()[0])
-            ep_count = int(self._conn.execute("SELECT COUNT(*) FROM episodes").fetchone()[0])
-            if ep_fts_count < ep_count:
-                self._conn.execute(
-                    """
-                    INSERT INTO episodes_fts (episode_id, search_text)
-                    SELECT episode_id, task_type || ' ' || strategy_name || ' ' || task_description || ' ' || code_summary
-                    FROM episodes
-                    WHERE episode_id NOT IN (SELECT episode_id FROM episodes_fts)
-                    """
+            # N2 + 3.3: backfill missing OR NULL search_text FTS rows atomically.
+            self._conn.execute(
+                """
+                INSERT INTO episodes_fts (episode_id, search_text)
+                SELECT e.episode_id, e.task_type || ' ' || e.strategy_name || ' ' || e.task_description || ' ' || e.code_summary
+                FROM episodes e
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM episodes_fts f
+                    WHERE f.episode_id = e.episode_id AND f.search_text IS NOT NULL
                 )
-            ls_fts_count = int(self._conn.execute("SELECT COUNT(*) FROM lessons_fts").fetchone()[0])
-            ls_count = int(self._conn.execute("SELECT COUNT(*) FROM lessons").fetchone()[0])
-            if ls_fts_count < ls_count:
-                self._conn.execute(
-                    """
-                    INSERT INTO lessons_fts (lesson_id, search_text)
-                    SELECT lesson_id, task_type || ' ' || strategy_name || ' ' || error_category || ' ' || rule_text
-                    FROM lessons
-                    WHERE lesson_id NOT IN (SELECT lesson_id FROM lessons_fts)
-                    """
+                """
+            )
+            self._conn.execute(
+                """
+                INSERT INTO lessons_fts (lesson_id, search_text)
+                SELECT l.lesson_id, l.task_type || ' ' || l.strategy_name || ' ' || l.error_category || ' ' || l.rule_text
+                FROM lessons l
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM lessons_fts f
+                    WHERE f.lesson_id = l.lesson_id AND f.search_text IS NOT NULL
                 )
+                """
+            )
             self._conn.commit()
             self._has_fts5 = True
         except sqlite3.OperationalError:
@@ -588,24 +588,28 @@ class MemoryStore:
         )
 
     def save_idea(self, idea: IdeaEntry) -> None:
-        self._conn.execute(
-            """
-            INSERT INTO idea_pool (
-                idea_id, competition, source_type, title, summary, score_hint, adopted, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                idea.idea_id,
-                idea.competition,
-                idea.source_type,
-                idea.title,
-                idea.summary,
-                idea.score_hint,
-                1 if idea.adopted else 0,
-                idea.created_at,
-            ),
-        )
-        self._conn.commit()
+        try:
+            self._conn.execute(
+                """
+                INSERT INTO idea_pool (
+                    idea_id, competition, source_type, title, summary, score_hint, adopted, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    idea.idea_id,
+                    idea.competition,
+                    idea.source_type,
+                    idea.title,
+                    idea.summary,
+                    idea.score_hint,
+                    1 if idea.adopted else 0,
+                    idea.created_at,
+                ),
+            )
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
 
     def list_ideas(self, competition: Optional[str] = None, limit: int = 200) -> List[IdeaEntry]:
         if competition:

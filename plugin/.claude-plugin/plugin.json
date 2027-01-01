@@ -1,6 +1,6 @@
 {
   "name": "kaggle-agent",
-  "version": "0.5.3",
+  "version": "0.5.4",
   "description": "Self-improving, TokenGuard-enforced Kaggle ML agent plugin for Claude Code, Codex, OpenCode, Gemini CLI, and Antigravity.",
   "skills": [
     "../SKILL.md"

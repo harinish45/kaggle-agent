@@ -384,6 +384,84 @@ class TestReviewRegressions(unittest.TestCase):
                 g = orch.propose_gate(competition="c", specialist_id="mlevolve", metric_before=0.80000, metric_after=0.80001)
                 self.assertEqual(g.verdict.value, "REVERT")
 
+    def test_v054_all_p1_and_p2_audit_fixes(self) -> None:
+        from kaggle_agent.l3_strategy.compaction import compact_messages
+        from kaggle_agent.l4_model.messages import ContextMessage, Priority
+
+        est = ConservativeEstimator()
+        # 2.7 (P1): duplicate ID with PINNED twin NEVER drops pinned message
+        dup_msgs = [
+            ContextMessage(id="dup", role="system", content="PIN", priority=Priority.PINNED, pinned=True),
+            ContextMessage(id="dup", role="system", content="N" * 3000, priority=Priority.NORMAL, turn_index=1),
+            ContextMessage(id="u1", role="user", content="go", priority=Priority.NORMAL, turn_index=2),
+        ]
+        r_dup = compact_messages(dup_msgs, input_budget=200, count_fn=est.count)
+        self.assertTrue(any(m.pinned for m in r_dup.messages))
+
+        # 2.8 (P2): repeated latest user turn survives _dedupe
+        rep_msgs = [
+            ContextMessage(id="u1", role="user", content="continue", priority=Priority.NORMAL, turn_index=0),
+            ContextMessage(id="a1", role="assistant", content="filler " * 3000, priority=Priority.NORMAL, turn_index=1),
+            ContextMessage(id="u2", role="user", content="continue", priority=Priority.NORMAL, turn_index=2),
+        ]
+        r_rep = compact_messages(rep_msgs, input_budget=600, count_fn=est.count)
+        self.assertTrue(any(m.id == "u2" for m in r_rep.messages) or not r_rep.fits_budget)
+
+        # 2.2b (P2): lone surrogate never raises UnicodeEncodeError
+        sur_msgs = [
+            ContextMessage(id="a", role="assistant", content="filler " * 2000, turn_index=0),
+            ContextMessage(id="u", role="user", content="bad \ud800 text", turn_index=1),
+        ]
+        self.assertIn("u", compact_messages(sur_msgs, 300, est.count).manifest.kept_ids)
+
+        # 4.3 / 4.4 (P1): NaN / +inf metrics rejected & efficiency safe
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "p1.sqlite3"
+            with MemoryStore(db) as store:
+                eng = SelfImprovementEngine(AgentConfig(db_path=str(db)), store, clock=FixedClock())
+                for bad_val in (float("nan"), float("inf")):
+                    with self.assertRaises(ValueError):
+                        eng.record_episode(
+                            competition="c", task_type="t", strategy_name="s", task_description="d",
+                            code_summary="x", metric_name="auc", metric_direction=MetricDirection.MAXIMIZE,
+                            metric_before=0.8, metric_after=bad_val, outcome=Outcome.IMPROVED, tokens_used=100,
+                        )
+                # 5.18 (P1): NULL challenge_code fails closed
+                orch = MetaOrchestrator(AgentConfig(db_path=str(db)), store, clock=FixedClock())
+                g = orch.propose_gate(competition="c", specialist_id="mlevolve", metric_before=0.8, metric_after=0.9)
+                store._conn.execute("UPDATE experiment_gates SET challenge_code=NULL WHERE gate_id=?", (g.gate_id,))
+                store._conn.commit()
+                with self.assertRaises(ValueError):
+                    orch.approve_submission(g.gate_id, ApprovalStatus.APPROVED, confirm_code=None)
+
+            # 5.10 (P1): tail truncation and full wipe detected by .anchor
+            aud_path = Path(tmp) / "aud.jsonl"
+            aud = AuditLogger(aud_path, clock=FixedClock())
+            aud.emit("e1", "s", {"i": 1})
+            aud.emit("e2", "s", {"i": 2})
+            self.assertTrue(aud.verify_chain()["valid"])
+            lines = aud_path.read_text(encoding="utf-8").splitlines()
+            aud_path.write_text(lines[0] + "\n", encoding="utf-8")
+            self.assertFalse(aud.verify_chain()["valid"])
+            aud_path.write_text("", encoding="utf-8")
+            self.assertFalse(aud.verify_chain()["valid"])
+
+            # 5.4 / 5.5 (P2): extra patterns and short secret keys redacted
+            ev = aud.emit("e3", "s", {"note": "sk_live_ABCDEFGH123456", "pwd": "secret", "cvv": "123"})
+            self.assertIn("[REDACTED]", ev["details"]["note"])
+            self.assertEqual(ev["details"]["pwd"], "[REDACTED]")
+            self.assertEqual(ev["details"]["cvv"], "[REDACTED]")
+
+            # 4.17 / 4.18 (P2): 1e309 rejected in non-prob mode & latin-1 submission supported
+            test_p = Path(tmp) / "t.csv"
+            test_p.write_text("id,target\n1,0\n2,0\n", encoding="utf-8")
+            sub_inf = Path(tmp) / "inf.csv"
+            sub_inf.write_text("id,target\n1,1e309\n2,0.5\n", encoding="utf-8")
+            self.assertFalse(validate_submission(sub_inf, test_p, "id", "target")["valid"])
+            sub_lat = Path(tmp) / "lat.csv"
+            sub_lat.write_bytes(b"id,target\n1,caf\xe9\n2,0.5\n")
+            self.assertTrue(validate_submission(sub_lat, test_p, "id", "target")["valid"])
+
 
 if __name__ == "__main__":
     unittest.main()

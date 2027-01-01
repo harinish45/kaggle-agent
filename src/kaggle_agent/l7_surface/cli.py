@@ -411,6 +411,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     [sys.executable, str(script)],
                     capture_output=True,
                     text=True,
+                    errors="replace",
                     timeout=args.timeout,
                     check=False,
                 )

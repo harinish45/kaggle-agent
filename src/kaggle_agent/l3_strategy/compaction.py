@@ -30,12 +30,13 @@ def _total_tokens(messages: Sequence[ContextMessage], count_fn: Callable[[str], 
 
 
 def _content_hash(msg: ContextMessage) -> str:
-    payload = f"{msg.role}\x00{msg.content.strip()}".encode("utf-8")
+    payload = f"{msg.role}\x00{msg.content.strip()}".encode("utf-8", "surrogatepass")
     return hashlib.sha256(payload).hexdigest()
 
 
 def _dedupe(messages: Sequence[ContextMessage]) -> Tuple[List[ContextMessage], List[str]]:
-    """Keep the first pinned occurrence (or first non-pinned occurrence) and drop duplicates."""
+    """Keep pinned and latest protected user/assistant turns; drop earlier duplicates."""
+    protected = _protected_recent_ids(messages)
     seen: dict[str, int] = {}
     kept: List[ContextMessage] = []
     dropped: List[str] = []
@@ -48,6 +49,11 @@ def _dedupe(messages: Sequence[ContextMessage]) -> Tuple[List[ContextMessage], L
                 dropped.append(msg.id)
                 continue
             if msg.effective_priority() == Priority.PINNED:
+                dropped.append(existing.id)
+                kept[idx] = msg
+                continue
+            # 2.8: Never drop the latest user/assistant turn — evict the earlier duplicate instead.
+            if msg.id in protected and existing.id not in protected:
                 dropped.append(existing.id)
                 kept[idx] = msg
                 continue
@@ -196,33 +202,37 @@ def _drop_lowest_non_pinned(
         Priority.PINNED: 99,
     }
     protected = _protected_recent_ids(messages)
-    token_map = {m.id: _msg_tokens(m, count_fn) for m in messages}
+    # 2.7: Key by (id, position) so a droppable twin sharing a PINNED id can NEVER remove the pinned message!
+    indexed = list(enumerate(messages))
+    token_map = {pos: _msg_tokens(m, count_fn) for pos, m in indexed}
     running = sum(token_map.values())
 
-    candidates = [m for m in messages if m.effective_priority() != Priority.PINNED]
-    # N18: Never drop protected recent user/assistant turns or HIGH-priority context;
-    # head-clipping / fail-closed REJECT handles overflow instead.
     candidates = [
-        m for m in candidates if m.id not in protected and m.effective_priority() != Priority.HIGH
+        (pos, m)
+        for pos, m in indexed
+        if m.effective_priority() != Priority.PINNED
+        and m.id not in protected
+        and m.effective_priority() != Priority.HIGH
     ]
     candidates.sort(
-        key=lambda m: (
-            priority_rank[m.effective_priority()],
-            m.turn_index,
-            m.id,
+        key=lambda item: (
+            priority_rank[item[1].effective_priority()],
+            item[1].turn_index,
+            item[1].id,
+            item[0],
         )
     )
 
-    drop_set: set[str] = set()
+    drop_positions: set[int] = set()
     dropped_order: List[str] = []
-    for cand in candidates:
+    for pos, cand in candidates:
         if running <= input_budget:
             break
-        drop_set.add(cand.id)
+        drop_positions.add(pos)
         dropped_order.append(cand.id)
-        running -= token_map[cand.id]
+        running -= token_map[pos]
 
-    current = [m for m in messages if m.id not in drop_set]
+    current = [m for pos, m in indexed if pos not in drop_positions]
     if dropped_order:
         marker = ContextMessage(
             id="tg-dropped-notice",
@@ -238,10 +248,10 @@ def _drop_lowest_non_pinned(
 
 
 def _repair_orphan_tools(messages: Sequence[ContextMessage]) -> List[ContextMessage]:
-    """Never leave a standalone tool output without a preceding non-tool message."""
+    """Convert any tool message not immediately following an assistant or tool message to system (2.10)."""
     repaired: List[ContextMessage] = []
     for msg in messages:
-        if msg.role == "tool" and not any(m.role in ("assistant", "system", "user") for m in repaired):
+        if msg.role == "tool" and (not repaired or repaired[-1].role not in ("assistant", "tool")):
             repaired.append(
                 ContextMessage(
                     id=msg.id,
