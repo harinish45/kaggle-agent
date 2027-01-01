@@ -210,6 +210,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_usage.add_argument("--session-id", default="default")
     p_usage.add_argument("--tokens", type=int, required=True)
 
+    sub.add_parser("sessions", help="List persisted session token usage records.")
+    p_sreset = sub.add_parser("session-reset", help="Reset session token usage without deleting memory tables.")
+    p_sreset.add_argument("--session-id", help="Reset only this session ID (omit to reset all).")
+
     p_record = sub.add_parser("record", help="Record an ML episode and evolve strategy weights.")
     p_record.add_argument("--competition", required=True)
     p_record.add_argument("--task-type", required=True)
@@ -633,6 +637,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         "remainingTokens": max(0, cfg.max_session_tokens - total),
                     }
                 )
+                return int(ExitCode.OK)
+
+            if args.command == "sessions":
+                _emit_json({"sessions": store.list_sessions(), "limitTokens": cfg.max_session_tokens})
+                return int(ExitCode.OK)
+
+            if args.command == "session-reset":
+                cleared = store.reset_session_used("default", args.session_id)
+                _emit_json({"reset": True, "sessionId": args.session_id or "ALL", "clearedRows": cleared})
                 return int(ExitCode.OK)
 
             if args.command == "doctor":

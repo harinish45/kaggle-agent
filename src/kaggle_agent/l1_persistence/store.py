@@ -198,6 +198,27 @@ class MemoryStore:
                 );
                 """
             )
+            # N2: backfill FTS tables seamlessly when upgrading a pre-v0.5 database.
+            ep_fts_count = int(self._conn.execute("SELECT COUNT(*) FROM episodes_fts").fetchone()[0])
+            ep_count = int(self._conn.execute("SELECT COUNT(*) FROM episodes").fetchone()[0])
+            if ep_fts_count == 0 and ep_count > 0:
+                self._conn.execute(
+                    """
+                    INSERT INTO episodes_fts (episode_id, search_text)
+                    SELECT episode_id, task_type || ' ' || strategy_name || ' ' || task_description || ' ' || code_summary
+                    FROM episodes
+                    """
+                )
+            ls_fts_count = int(self._conn.execute("SELECT COUNT(*) FROM lessons_fts").fetchone()[0])
+            ls_count = int(self._conn.execute("SELECT COUNT(*) FROM lessons").fetchone()[0])
+            if ls_fts_count == 0 and ls_count > 0:
+                self._conn.execute(
+                    """
+                    INSERT INTO lessons_fts (lesson_id, search_text)
+                    SELECT lesson_id, task_type || ' ' || strategy_name || ' ' || error_category || ' ' || rule_text
+                    FROM lessons
+                    """
+                )
             self._conn.commit()
             self._has_fts5 = True
         except sqlite3.OperationalError:
@@ -243,6 +264,36 @@ class MemoryStore:
                 (t_id, s_id),
             ).fetchone()
             return int(row["used_tokens"])
+
+    def reset_session_used(self, tenant_id: str, session_id: Optional[str] = None) -> int:
+        """Reset cumulative session token usage without touching memory tables (fixes Finding B)."""
+        t_id = tenant_id or "default"
+        with self.atomic():
+            if session_id:
+                cur = self._conn.execute(
+                    "DELETE FROM session_usage WHERE tenant_id = ? AND session_id = ?",
+                    (t_id, session_id),
+                )
+            else:
+                cur = self._conn.execute(
+                    "DELETE FROM session_usage WHERE tenant_id = ?",
+                    (t_id,),
+                )
+            return int(cur.rowcount)
+
+    def list_sessions(self) -> List[dict]:
+        rows = self._conn.execute(
+            "SELECT tenant_id, session_id, used_tokens, updated_at FROM session_usage ORDER BY updated_at DESC"
+        ).fetchall()
+        return [
+            {
+                "tenantId": r["tenant_id"],
+                "sessionId": r["session_id"],
+                "usedTokens": r["used_tokens"],
+                "updatedAt": r["updated_at"],
+            }
+            for r in rows
+        ]
 
     def get_episode_by_idempotency_key(self, key: str) -> Optional[Episode]:
         row = self._conn.execute(
@@ -297,23 +348,40 @@ class MemoryStore:
         if commit:
             self._conn.commit()
 
-    def search_episodes_fts(self, query: str, limit: int = 20) -> List[Episode]:
+    def search_episodes_fts(
+        self,
+        query: str,
+        task_type: Optional[str] = None,
+        limit: int = 20,
+    ) -> List[Episode]:
         if not self._has_fts5 or not query.strip():
             return []
         safe_q = " OR ".join(tok for tok in query.replace('"', " ").split() if len(tok) > 1)
         if not safe_q:
             return []
         try:
-            rows = self._conn.execute(
-                """
-                SELECT e.* FROM episodes_fts f
-                JOIN episodes e ON e.episode_id = f.episode_id
-                WHERE episodes_fts MATCH ?
-                ORDER BY bm25(episodes_fts)
-                LIMIT ?
-                """,
-                (safe_q, limit),
-            ).fetchall()
+            if task_type:
+                rows = self._conn.execute(
+                    """
+                    SELECT e.* FROM episodes_fts f
+                    JOIN episodes e ON e.episode_id = f.episode_id
+                    WHERE episodes_fts MATCH ? AND e.task_type = ?
+                    ORDER BY bm25(episodes_fts)
+                    LIMIT ?
+                    """,
+                    (safe_q, task_type, limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT e.* FROM episodes_fts f
+                    JOIN episodes e ON e.episode_id = f.episode_id
+                    WHERE episodes_fts MATCH ?
+                    ORDER BY bm25(episodes_fts)
+                    LIMIT ?
+                    """,
+                    (safe_q, limit),
+                ).fetchall()
             return [self._row_to_episode(r) for r in rows]
         except sqlite3.OperationalError:
             return []

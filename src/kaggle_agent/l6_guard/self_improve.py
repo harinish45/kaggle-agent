@@ -217,10 +217,12 @@ class SelfImprovementEngine:
     ) -> dict:
         """Retrieve top lessons and few-shot episodes (FTS5-backed when available)."""
         all_lessons = self._store.list_lessons(task_type=task_type, limit=500)
-        fts_episodes = self._store.search_episodes_fts(query, limit=50) if query.strip() else []
+        fts_episodes = (
+            self._store.search_episodes_fts(query, task_type=task_type, limit=50)
+            if query.strip()
+            else []
+        )
         all_episodes = fts_episodes or self._store.list_episodes(task_type=task_type, limit=500)
-        if task_type:
-            all_episodes = [e for e in all_episodes if e.task_type == task_type]
 
         stats_map = {
             (s.task_type, s.strategy_name): s

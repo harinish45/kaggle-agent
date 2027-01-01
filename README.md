@@ -72,7 +72,36 @@ kaggle-agent doctor
 
 # Run the unified 10-specialist MasterEngine pipeline under offline TokenGuard
 kaggle-agent master --competition glass-2026 --modality tabular --metric accuracy --csv path/to/train.csv --target Type --live
+
+# Validate submission integrity deterministically
+kaggle-agent validate-submission --sub submission.csv --test test.csv --id Id --target Type [--prob-bounds]
+
+# Run a local training script with timeout & exit-code error mapping
+kaggle-agent run --script train.py --timeout 3600
+
+# Audit chain verification & session token ledger management
+kaggle-agent verify-audit
+kaggle-agent sessions
+kaggle-agent record-usage --session-id default --tokens 1200
+kaggle-agent session-reset --session-id default
+
+# APEX-10 orchestration commands (config: apex_config.toml, prompts: apex/prompts/)
+kaggle-agent apex-route --domain tabular --metric accuracy --rows 214 --cols 10
+kaggle-agent apex-kill-check --elapsed-ratio 0.45
+kaggle-agent apex-memorize --input memory_record.json
+kaggle-agent apex-meta-eval
 ```
+
+### `context.json` Schema (`kaggle-agent check`)
+```json
+{
+  "messages": [
+    { "id": "sys", "role": "system", "content": "Rules...", "priority": "PINNED", "turn_index": 0, "pinned": true },
+    { "id": "u1",  "role": "user",   "content": "Task...",  "priority": "NORMAL", "turn_index": 1, "pinned": false }
+  ]
+}
+```
+Default tokenizer is 100% offline (class/script-weighted estimator). Set `KAGGLE_AGENT_TOKENIZER=tiktoken` to opt into `tiktoken` when installed.
 
 ## Quick Start
 

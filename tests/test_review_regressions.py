@@ -176,6 +176,56 @@ class TestReviewRegressions(unittest.TestCase):
         self.assertGreater(est.count("1234567890" * 10), est.count("abcdefghij" * 10))
         self.assertGreater(est.count("你好世界测试" * 5), est.count("hello world" * 2))
 
+    def test_v051_n1_n2_n3_n4_g1_regressions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {
+                "KAGGLE_AGENT_DB_PATH": str(Path(tmp) / "mem.sqlite3"),
+                "KAGGLE_AGENT_AUDIT_PATH": str(Path(tmp) / "audit.jsonl"),
+                "KAGGLE_AGENT_SESSION_LIMIT": "5000",
+            }
+            # N3: audit log preserves numeric tokens_before / tokens_after / tokens_used
+            aud = AuditLogger(env["KAGGLE_AGENT_AUDIT_PATH"], clock=FixedClock())
+            ev = aud.emit("guard_allowed", "s1", {"tokens_before": 120, "tokens_after": 100, "tokens_used": 50, "api_key": "secret"})
+            self.assertEqual(ev["details"]["tokens_before"], 120)
+            self.assertEqual(ev["details"]["tokens_after"], 100)
+            self.assertEqual(ev["details"]["tokens_used"], 50)
+            self.assertEqual(ev["details"]["api_key"], "[REDACTED]")
+
+            # Finding B / N4: session-reset clears usage without touching memory tables
+            with MemoryStore(env["KAGGLE_AGENT_DB_PATH"]) as store:
+                store.add_session_used("default", "sesX", 4999, "2027-01-01T00:00:00Z")
+                eng = SelfImprovementEngine(AgentConfig(db_path=env["KAGGLE_AGENT_DB_PATH"]), store, clock=FixedClock())
+                eng.record_episode(
+                    competition="c", task_type="model_diversity", strategy_name="catboost",
+                    task_description="train catboost", code_summary="5-fold catboost",
+                    metric_name="acc", metric_direction=MetricDirection.MAXIMIZE,
+                    metric_before=0.7, metric_after=0.8, outcome=Outcome.IMPROVED, tokens_used=500,
+                )
+                # N1: task_type pushed into FTS query finds model_diversity even with many feature_eng episodes
+                for i in range(60):
+                    eng.record_episode(
+                        competition="c", task_type="feature_eng", strategy_name=f"fe_{i}",
+                        task_description="train feature engineering", code_summary=f"fe {i}",
+                        metric_name="acc", metric_direction=MetricDirection.MAXIMIZE,
+                        metric_before=0.7, metric_after=0.71, outcome=Outcome.IMPROVED, tokens_used=100,
+                    )
+                ctx = eng.retrieve_context("train", task_type="model_diversity")
+                self.assertGreaterEqual(len(ctx["fewShots"]), 1)
+                self.assertEqual(ctx["fewShots"][0]["taskType"], "model_diversity")
+
+                # G1: approve requires confirm_code when challenge exists
+                orch = MetaOrchestrator(AgentConfig(db_path=env["KAGGLE_AGENT_DB_PATH"]), store, clock=FixedClock())
+                g = orch.propose_gate(competition="c", specialist_id="mlevolve", metric_before=0.7, metric_after=0.8)
+                with self.assertRaises(ValueError):
+                    orch.approve_submission(g.gate_id, ApprovalStatus.APPROVED)
+
+            buf = io.StringIO()
+            with patch.dict(os.environ, env, clear=False), redirect_stdout(buf):
+                self.assertEqual(main(["session-reset", "--session-id", "sesX"]), 0)
+            with MemoryStore(env["KAGGLE_AGENT_DB_PATH"]) as store:
+                self.assertEqual(store.get_session_used("default", "sesX"), 0)
+                self.assertEqual(store.count_episodes(), 61)
+
 
 if __name__ == "__main__":
     unittest.main()

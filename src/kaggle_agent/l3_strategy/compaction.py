@@ -96,13 +96,14 @@ def _clip_oversized_non_pinned(
     messages: Sequence[ContextMessage],
     max_chars: int,
 ) -> Tuple[List[ContextMessage], List[str]]:
-    """Head/tail-clip oversized non-pinned single messages before dropping them."""
+    """Head/tail-clip oversized non-pinned LOW/NORMAL messages; protect HIGH & recent turns (N6)."""
+    protected = _protected_recent_ids(messages)
     out: List[ContextMessage] = []
     summarized: List[str] = []
     for msg in messages:
         if (
-            msg.effective_priority() != Priority.PINNED
-            and msg.effective_priority() != Priority.TOOL_OUTPUT
+            msg.effective_priority() in (Priority.LOW, Priority.NORMAL)
+            and msg.id not in protected
             and len(msg.content) > max_chars
         ):
             clipped = _clip_text(msg.content, max_chars)

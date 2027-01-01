@@ -3,6 +3,19 @@
 All notable changes to this project will be documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.5.1] - 2027-01-01
+
+### Fixed
+- **Finding A / N11:** Synced root `kaggle_agent.toml` and `EvolutionConfig` defaults to `min_promotion_runs = 5`, `promotion_min_success_rate = 0.65`, `gpt-5 = 400000/16384`.
+- **Finding B / N4:** Added `sessions` and `session-reset [--session-id X]` CLI commands to clear `session_usage` without deleting memory tables.
+- **N1:** Pushed `task_type` filter directly into SQLite FTS5 query in `search_episodes_fts`.
+- **N2:** Automatic FTS5 backfill on startup/upgrade when legacy rows exist and FTS tables are empty.
+- **N3:** Refined audit redaction to exact/suffix secret keys so numeric `tokens_before` / `tokens_after` / `tokens_used` counters remain auditable.
+- **N5:** Made `tiktoken` strictly opt-in (`KAGGLE_AGENT_TOKENIZER=tiktoken`) to guarantee zero network I/O on the default guard path.
+- **N6:** Protected `Priority.HIGH` and latest user/assistant turns from `_clip_oversized_non_pinned`.
+- **G1 / N8:** Made `--confirm-code` mandatory in `approve` whenever a gate carries a stored challenge code.
+- **N13 / Reflection:** Added `*.key` / `*.lock` to `.gitignore` and restored `X has N features` / `expecting N features` sklearn shape matching.
+
 ## [0.5.0] - 2027-01-01
 
 ### Fixed

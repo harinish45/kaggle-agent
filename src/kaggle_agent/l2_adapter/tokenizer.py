@@ -74,9 +74,12 @@ class ResilientTokenizer:
         fallback: ConservativeEstimator | None = None,
         on_fallback: Callable[[str], None] | None = None,
         chars_per_token: float = 3.2,
+        use_tiktoken: bool = False,
     ) -> None:
         self._fallback = fallback or ConservativeEstimator(chars_per_token=chars_per_token)
-        self._primary = primary or _try_load_tiktoken() or self._fallback
+        # Opt-in only (fixes N5: never silently download BPE vocab on default offline guard path).
+        tik = _try_load_tiktoken() if use_tiktoken else None
+        self._primary = primary or tik or self._fallback
         self._on_fallback = on_fallback
         self.fallback_count = 0
         self.using_exact_tokenizer = primary is not None or (self._primary is not self._fallback)

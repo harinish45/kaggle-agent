@@ -16,6 +16,8 @@ htmlcov/
 *.sqlite3-wal
 *.sqlite3-shm
 *.jsonl
+*.key
+*.lock
 submission*.csv
 data/
 input/

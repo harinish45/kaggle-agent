@@ -15,18 +15,25 @@ from typing import Any, Dict, Iterator, Tuple
 from kaggle_agent.l2_adapter.clock import Clock, SystemClock
 
 _GENESIS_HASH = "0" * 64
-_SENSITIVE_SUBSTRINGS = (
-    "secret",
-    "token",
-    "api_key",
-    "apikey",
-    "password",
-    "passwd",
-    "cookie",
-    "authorization",
-    "credential",
-    "raw_prompt",
-    "prompt",
+_EXACT_SECRET_KEYS = frozenset(
+    {
+        "secret",
+        "token",
+        "api_key",
+        "apikey",
+        "password",
+        "passwd",
+        "cookie",
+        "authorization",
+        "credential",
+        "raw_prompt",
+        "prompt",
+        "access_token",
+        "refresh_token",
+        "auth_token",
+        "bearer_token",
+        "id_token",
+    }
 )
 _SECRET_VALUE_PATTERNS: Tuple[re.Pattern[str], ...] = (
     re.compile(r"\bsk-[A-Za-z0-9_\-]{10,}\b"),
@@ -37,6 +44,13 @@ _SECRET_VALUE_PATTERNS: Tuple[re.Pattern[str], ...] = (
 )
 
 
+def _is_secret_key(key: str) -> bool:
+    kl = key.lower()
+    if kl in _EXACT_SECRET_KEYS:
+        return True
+    return kl.endswith(("_secret", "_password", "_apikey", "_api_key", "_cookie", "_token"))
+
+
 def _scrub_string(value: str) -> str:
     cleaned = value
     for pat in _SECRET_VALUE_PATTERNS:
@@ -45,12 +59,11 @@ def _scrub_string(value: str) -> str:
 
 
 def _redact(obj: Any) -> Any:
-    """Recursively redact sensitive keys and secret-like string values."""
+    """Recursively redact secret keys and token-like values without hiding numeric audit metrics."""
     if isinstance(obj, dict):
         out: Dict[str, Any] = {}
         for k, v in obj.items():
-            kl = str(k).lower()
-            if any(sub in kl for sub in _SENSITIVE_SUBSTRINGS):
+            if _is_secret_key(str(k)):
                 out[k] = "[REDACTED]"
             else:
                 out[k] = _redact(v)

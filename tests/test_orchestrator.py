@@ -98,7 +98,11 @@ class TestMetaOrchestrator(unittest.TestCase):
                     metric_after=0.85,
                 )
                 self.assertEqual(g1.verdict, GateVerdict.KEEP)
-                approved = orch.approve_submission(g1.gate_id, ApprovalStatus.APPROVED)
+                approved = orch.approve_submission(
+                    g1.gate_id,
+                    ApprovalStatus.APPROVED,
+                    confirm_code=store.get_gate_challenge(g1.gate_id),
+                )
                 self.assertEqual(approved.approval_status, ApprovalStatus.APPROVED)
 
                 g2 = orch.propose_gate(
@@ -108,7 +112,11 @@ class TestMetaOrchestrator(unittest.TestCase):
                     metric_after=0.87,
                 )
                 with self.assertRaises(ValueError):
-                    orch.approve_submission(g2.gate_id, ApprovalStatus.APPROVED)
+                    orch.approve_submission(
+                        g2.gate_id,
+                        ApprovalStatus.APPROVED,
+                        confirm_code=store.get_gate_challenge(g2.gate_id),
+                    )
 
     def test_cli_specialists_and_route(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

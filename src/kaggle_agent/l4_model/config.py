@@ -30,8 +30,8 @@ class TokenGuardConfig:
 class EvolutionConfig:
     """Self-improvement promotion/demotion thresholds."""
 
-    min_promotion_runs: int = 2
-    promotion_min_success_rate: float = 0.60
+    min_promotion_runs: int = 5
+    promotion_min_success_rate: float = 0.65
     demotion_max_success_rate: float = 0.30
     ema_alpha: float = 0.35
     max_lessons_per_prompt: int = 6

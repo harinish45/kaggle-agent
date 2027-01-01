@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import Optional, Sequence, Tuple
 
@@ -75,7 +76,8 @@ class PreflightGuard:
     ) -> None:
         self._config = config
         self._tokenizer = tokenizer or ResilientTokenizer(
-            chars_per_token=config.tokenguard.chars_per_token
+            chars_per_token=config.tokenguard.chars_per_token,
+            use_tiktoken=os.getenv("KAGGLE_AGENT_TOKENIZER", "").lower() == "tiktoken",
         )
         self._ledger = ledger or SessionLedger(config.max_session_tokens)
         self._store = store

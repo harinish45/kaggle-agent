@@ -21,7 +21,7 @@ _ERROR_PATTERNS: tuple[tuple[ErrorCategory, re.Pattern[str]], ...] = (
     (ErrorCategory.TIMEOUT, re.compile(r"\b(?:timeout|timed out|deadline exceeded)\b", re.I)),
     (ErrorCategory.LEAKAGE, re.compile(r"\b(?:target leakage|data leakage|leakage|future data|fit_transform on full)\b", re.I)),
     (ErrorCategory.MISSING_COLUMN, re.compile(r"\b(?:not in index|missing column|no column|column .+ not found)\b", re.I)),
-    (ErrorCategory.SHAPE, re.compile(r"\b(?:shape mismatch|dimension mismatch|operands could not be broadcast|found input variables with inconsistent numbers of samples)\b", re.I)),
+    (ErrorCategory.SHAPE, re.compile(r"\b(?:shape mismatch|dimension mismatch|operands could not be broadcast|found input variables with inconsistent numbers of samples|x has \d+ features|expecting \d+ features)\b", re.I)),
     (ErrorCategory.DTYPE, re.compile(r"\b(?:could not convert string|invalid dtype|contains nan|input contains infinity|inf values)\b", re.I)),
     (ErrorCategory.IMPORT, re.compile(r"\bno module named\b", re.I)),
     (ErrorCategory.SYNTAX, re.compile(r"\b(?:invalid syntax|unexpected indent|is not defined)\b", re.I)),
