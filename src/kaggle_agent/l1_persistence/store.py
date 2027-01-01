@@ -198,25 +198,27 @@ class MemoryStore:
                 );
                 """
             )
-            # N2: backfill FTS tables seamlessly when upgrading a pre-v0.5 database.
+            # N2: backfill any missing rows (handles v0.4 -> v0.5.0 -> v0.5.2 partial upgrades).
             ep_fts_count = int(self._conn.execute("SELECT COUNT(*) FROM episodes_fts").fetchone()[0])
             ep_count = int(self._conn.execute("SELECT COUNT(*) FROM episodes").fetchone()[0])
-            if ep_fts_count == 0 and ep_count > 0:
+            if ep_fts_count < ep_count:
                 self._conn.execute(
                     """
                     INSERT INTO episodes_fts (episode_id, search_text)
                     SELECT episode_id, task_type || ' ' || strategy_name || ' ' || task_description || ' ' || code_summary
                     FROM episodes
+                    WHERE episode_id NOT IN (SELECT episode_id FROM episodes_fts)
                     """
                 )
             ls_fts_count = int(self._conn.execute("SELECT COUNT(*) FROM lessons_fts").fetchone()[0])
             ls_count = int(self._conn.execute("SELECT COUNT(*) FROM lessons").fetchone()[0])
-            if ls_fts_count == 0 and ls_count > 0:
+            if ls_fts_count < ls_count:
                 self._conn.execute(
                     """
                     INSERT INTO lessons_fts (lesson_id, search_text)
                     SELECT lesson_id, task_type || ' ' || strategy_name || ' ' || error_category || ' ' || rule_text
                     FROM lessons
+                    WHERE lesson_id NOT IN (SELECT lesson_id FROM lessons_fts)
                     """
                 )
             self._conn.commit()

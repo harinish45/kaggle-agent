@@ -227,7 +227,7 @@ def decide_keep_or_revert(
     metric_before: float,
     metric_after: float,
     direction: MetricDirection = MetricDirection.MAXIMIZE,
-    min_delta: float = 0.0,
+    min_delta: float = 1e-4,
     leakage_detected: bool = False,
 ) -> Tuple[GateVerdict, float, str]:
     """Pure ResearchForge keep-or-revert experiment gate."""

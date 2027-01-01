@@ -226,6 +226,73 @@ class TestReviewRegressions(unittest.TestCase):
                 self.assertEqual(store.get_session_used("default", "sesX"), 0)
                 self.assertEqual(store.count_episodes(), 61)
 
+    def test_v052_n18_n17_n2_finding2_finding3(self) -> None:
+        from kaggle_agent.l3_strategy.compaction import compact_messages
+        from kaggle_agent.l3_strategy.router import decide_keep_or_revert
+        from kaggle_agent.l4_model.messages import ContextMessage, Priority
+        from kaggle_agent.l4_model.specialists import GateVerdict
+
+        # N18: oversized latest user turn is head-clipped or rejected, NEVER dropped!
+        est = ConservativeEstimator()
+        msgs = [
+            ContextMessage(id="sys", role="system", content="Rules", priority=Priority.PINNED, pinned=True),
+            ContextMessage(id="u_last", role="user", content="IMPORTANT INSTRUCTION " * 250, priority=Priority.NORMAL, turn_index=1),
+        ]
+        res = compact_messages(msgs, input_budget=250, count_fn=est.count)
+        self.assertIn("u_last", [m.id for m in res.messages])
+
+        # N17: camelCase & AWS keys redacted; numeric metrics preserved
+        with tempfile.TemporaryDirectory() as tmp:
+            aud = AuditLogger(Path(tmp) / "audit.jsonl", clock=FixedClock())
+            ev = aud.emit(
+                "evt", "s1",
+                {
+                    "AWS_SECRET_ACCESS_KEY": "aws_super",
+                    "accessToken": "acc_super",
+                    "clientSecret": "cli_super",
+                    "private_key": "priv_super",
+                    "tokens_used": 4321,
+                },
+            )
+            self.assertEqual(ev["details"]["AWS_SECRET_ACCESS_KEY"], "[REDACTED]")
+            self.assertEqual(ev["details"]["accessToken"], "[REDACTED]")
+            self.assertEqual(ev["details"]["clientSecret"], "[REDACTED]")
+            self.assertEqual(ev["details"]["private_key"], "[REDACTED]")
+            self.assertEqual(ev["details"]["tokens_used"], 4321)
+
+            # N2: partial upgrade backfill when fts_rows < episodes
+            db = Path(tmp) / "upg.sqlite3"
+            with MemoryStore(db) as store:
+                eng = SelfImprovementEngine(AgentConfig(db_path=str(db)), store, clock=FixedClock())
+                ep = eng.record_episode(
+                    competition="c", task_type="fe", strategy_name="s1", task_description="unique_legacy_tok",
+                    code_summary="legacy", metric_name="acc", metric_direction=MetricDirection.MAXIMIZE,
+                    metric_before=0.7, metric_after=0.8, outcome=Outcome.IMPROVED, tokens_used=100,
+                )
+                eng.record_episode(
+                    competition="c", task_type="fe", strategy_name="s2", task_description="newer_tok",
+                    code_summary="newer", metric_name="acc", metric_direction=MetricDirection.MAXIMIZE,
+                    metric_before=0.7, metric_after=0.8, outcome=Outcome.IMPROVED, tokens_used=100,
+                )
+                # Simulate v0.5.0 state where first episode is missing from FTS5
+                store._conn.execute("DELETE FROM episodes_fts WHERE episode_id = ?", (ep.episode.episode_id,))
+                store._conn.commit()
+            with MemoryStore(db) as store2:
+                found = store2.search_episodes_fts("unique_legacy_tok")
+                self.assertEqual(len(found), 1)
+
+        # Finding 2: default min_delta rejects tiny noise
+        v_noise, _, _ = decide_keep_or_revert(0.80000, 0.80001)
+        self.assertEqual(v_noise, GateVerdict.REVERT)
+
+        # Finding 3: catastrophic token failure clamped to [-50, +50]
+        ep_huge = Episode("h", "c", "t", "s", "d", "s", "h", "acc", MetricDirection.MAXIMIZE, 0.7, 0.7, 2_000_000, 1, Outcome.FAILED, ErrorCategory.OTHER, "err", "2027-01-01T00:00:00Z")
+        self.assertEqual(compute_episode_efficiency(ep_huge), -50.0)
+
+        # N13: sklearn shape errors
+        self.assertEqual(categorize_error("Found array with 0 sample(s)"), ErrorCategory.SHAPE)
+        self.assertEqual(categorize_error("shapes (10,3) and (4,2) not aligned"), ErrorCategory.SHAPE)
+
 
 if __name__ == "__main__":
     unittest.main()

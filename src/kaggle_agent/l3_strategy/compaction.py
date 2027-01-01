@@ -197,9 +197,13 @@ def _drop_lowest_non_pinned(
     running = sum(token_map.values())
 
     candidates = [m for m in messages if m.effective_priority() != Priority.PINNED]
+    # N18: Never drop protected recent user/assistant turns or HIGH-priority context;
+    # head-clipping / fail-closed REJECT handles overflow instead.
+    candidates = [
+        m for m in candidates if m.id not in protected and m.effective_priority() != Priority.HIGH
+    ]
     candidates.sort(
         key=lambda m: (
-            1 if m.id in protected else 0,
             priority_rank[m.effective_priority()],
             m.turn_index,
             m.id,
@@ -304,6 +308,41 @@ def compact_messages(
         if d2:
             strategies.append("truncate_with_marker")
             dropped_ids.extend(d2)
+
+    # N18: If a protected message (last user/assistant or HIGH) still overflows the budget,
+    # head-clip it to fit rather than ever dropping the current request silently!
+    if _total_tokens(current, count_fn) > input_budget:
+        protected = _protected_recent_ids(current)
+        clipped_any = False
+        rebuilt: List[ContextMessage] = []
+        other_tokens = _total_tokens(current, count_fn)
+        for msg in current:
+            if (msg.id in protected or msg.effective_priority() == Priority.HIGH) and msg.effective_priority() != Priority.PINNED:
+                this_tok = _msg_tokens(msg, count_fn)
+                avail_tok = max(0, input_budget - (other_tokens - this_tok) - 8)
+                if avail_tok >= 16 and this_tok > avail_tok:
+                    # Head-clip conservatively so the leading instruction survives.
+                    approx_chars = max(32, int(avail_tok * 2.0))
+                    clipped = f"{msg.content[:approx_chars]}\n{MARKER_SUMMARY} head-clipped {len(msg.content) - approx_chars} chars"
+                    rebuilt.append(
+                        ContextMessage(
+                            id=msg.id,
+                            role=msg.role,
+                            content=clipped,
+                            priority=msg.priority,
+                            turn_index=msg.turn_index,
+                            pinned=msg.pinned,
+                        )
+                    )
+                    summarized_ids.append(msg.id)
+                    other_tokens = other_tokens - this_tok + _msg_tokens(rebuilt[-1], count_fn)
+                    clipped_any = True
+                    continue
+            rebuilt.append(msg)
+        if clipped_any:
+            current = rebuilt
+            if "clip_protected" not in strategies:
+                strategies.append("clip_protected")
 
     current = _repair_orphan_tools(current)
     tokens_after = _total_tokens(current, count_fn)

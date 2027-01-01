@@ -15,25 +15,17 @@ from typing import Any, Dict, Iterator, Tuple
 from kaggle_agent.l2_adapter.clock import Clock, SystemClock
 
 _GENESIS_HASH = "0" * 64
-_EXACT_SECRET_KEYS = frozenset(
-    {
-        "secret",
-        "token",
-        "api_key",
-        "apikey",
-        "password",
-        "passwd",
-        "cookie",
-        "authorization",
-        "credential",
-        "raw_prompt",
-        "prompt",
-        "access_token",
-        "refresh_token",
-        "auth_token",
-        "bearer_token",
-        "id_token",
-    }
+_CAMEL_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+_SECRET_KEY_TOKENS = (
+    "secret",
+    "token",
+    "key",
+    "password",
+    "passwd",
+    "cookie",
+    "authorization",
+    "credential",
+    "prompt",
 )
 _SECRET_VALUE_PATTERNS: Tuple[re.Pattern[str], ...] = (
     re.compile(r"\bsk-[A-Za-z0-9_\-]{10,}\b"),
@@ -45,10 +37,8 @@ _SECRET_VALUE_PATTERNS: Tuple[re.Pattern[str], ...] = (
 
 
 def _is_secret_key(key: str) -> bool:
-    kl = key.lower()
-    if kl in _EXACT_SECRET_KEYS:
-        return True
-    return kl.endswith(("_secret", "_password", "_apikey", "_api_key", "_cookie", "_token"))
+    normalized = _CAMEL_RE.sub("_", key).lower()
+    return any(tok in normalized for tok in _SECRET_KEY_TOKENS)
 
 
 def _scrub_string(value: str) -> str:
@@ -59,11 +49,11 @@ def _scrub_string(value: str) -> str:
 
 
 def _redact(obj: Any) -> Any:
-    """Recursively redact secret keys and token-like values without hiding numeric audit metrics."""
+    """Type-aware recursive redaction: redact secret strings/nested keys, preserve numbers (N17)."""
     if isinstance(obj, dict):
         out: Dict[str, Any] = {}
         for k, v in obj.items():
-            if _is_secret_key(str(k)):
+            if _is_secret_key(str(k)) and isinstance(v, str):
                 out[k] = "[REDACTED]"
             else:
                 out[k] = _redact(v)

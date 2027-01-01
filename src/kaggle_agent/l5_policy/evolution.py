@@ -7,22 +7,21 @@ from kaggle_agent.l4_model.memory import Episode, Outcome, StrategyStats, Strate
 
 
 def compute_episode_efficiency(episode: Episode) -> float:
-    """Score efficiency: reward cheap wins, penalize EXPENSIVE failures (fixes S1 inversion)."""
+    """Score efficiency clamped to [-50, +50] so one outlier never poisons EMA (Finding 3)."""
     token_k = max(episode.tokens_used / 1000.0, 0.1)
     retry_penalty = 1.0 / max(episode.iterations_to_pass, 1)
     gain = episode.metric_gain()
 
     if episode.outcome == Outcome.IMPROVED:
         base = 1.0 + min(max(gain * 100.0, 0.0), 50.0)
-        return round((base * retry_penalty) / token_k, 6)
-    if episode.outcome == Outcome.SUCCEEDED:
-        # Neutral-positive: ran cleanly without metric regression.
-        return round((0.25 * retry_penalty) / token_k, 6)
-    if episode.outcome == Outcome.REGRESSED:
-        # Penalize token waste proportionally instead of dividing by token_k.
-        return round(-(0.5 + 0.1 * token_k), 6)
-    # FAILED: expensive failures score strictly worse than cheap failures.
-    return round(-(1.0 + 0.2 * token_k), 6)
+        raw = (base * retry_penalty) / token_k
+    elif episode.outcome == Outcome.SUCCEEDED:
+        raw = (0.25 * retry_penalty) / token_k
+    elif episode.outcome == Outcome.REGRESSED:
+        raw = -(0.5 + 0.1 * token_k)
+    else:
+        raw = -(1.0 + 0.2 * token_k)
+    return round(max(-50.0, min(50.0, raw)), 6)
 
 
 def classify_strategy_status(

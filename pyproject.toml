@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kaggle-agent"
-version = "0.5.1"
+version = "0.5.2"
 description = "Self-improving, TokenGuard-enforced Kaggle ML agent engine and portable plugin for CLI agents (Claude Code, Codex, OpenCode, Gemini CLI, Antigravity)."
 readme = "README.md"
 license = { text = "MIT" }

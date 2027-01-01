@@ -63,6 +63,22 @@ Use `kaggle-agent` on every Kaggle or tabular ML competition task so the agent *
    kaggle-agent specialist-record --modality <...> --specialist <id> --outcome <improved|succeeded|regressed|failed> --tokens-used <int>
    kaggle-agent portfolio
    ```
+9. **Execution, validation, audit & session controls (`v0.5.2`):**
+   ```bash
+   kaggle-agent doctor                                                     # verify 10/10 local specialists
+   kaggle-agent master --competition <slug> --modality tabular --metric <m> --csv train.csv --target <col> --live
+   kaggle-agent run --script train.py --timeout 3600                       # run with timeout & exit-code mapping
+   kaggle-agent validate-submission --sub submission.csv --test test.csv --id <id> --target <target> [--prob-bounds]
+   kaggle-agent verify-audit                                               # verify HMAC audit chain
+   kaggle-agent sessions                                                   # inspect persisted session usage
+   kaggle-agent record-usage --session-id default --tokens <int>           # charge actual post-flight tokens
+   kaggle-agent session-reset --session-id default                         # reset usage without deleting memory
+   kaggle-agent approve --gate-id <gt_id> --decision approved --confirm-code <code>
+   kaggle-agent apex-route --domain tabular --metric <m> --rows <n> --cols <c>
+   kaggle-agent apex-kill-check --elapsed-ratio 0.45
+   kaggle-agent apex-memorize --input memory_record.json
+   kaggle-agent apex-meta-eval
+   ```
 
 ## Operating Rules
 

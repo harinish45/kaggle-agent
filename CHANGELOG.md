@@ -3,6 +3,17 @@
 All notable changes to this project will be documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.5.2] - 2027-01-01
+
+### Fixed
+- **N18 (Protected turn safety):** Compaction never drops the latest user/assistant turn or `Priority.HIGH` messages — it head-clips to fit remaining budget or fails closed (`REJECT`, exit `2`).
+- **N2 (Partial-upgrade FTS5 backfill):** Backfills missing rows whenever `fts_count < row_count`, fixing `v0.4 -> v0.5.0 -> v0.5.2` upgrade paths.
+- **N17 (Type-aware audit redaction):** Normalizes camelCase to snake_case and redacts string values for `secret`/`token`/`key`/`password`/`cookie`/`credential`/`authorization`/`prompt` keys while preserving numeric token metrics.
+- **Finding 2 (Gate noise default):** Raised `decide_keep_or_revert` default `min_delta` from `0.0` to `1e-4`.
+- **Finding 3 (EMA outlier clamping):** Clamped per-episode efficiency scores to `[-50.0, +50.0]`.
+- **N13 (sklearn SHAPE regex):** Added `Found array with 0 sample` and `shapes ... not aligned`.
+- **N19 (`SKILL.md` sync):** Documented `run`, `validate-submission`, `verify-audit`, `sessions`, `session-reset`, `record-usage`, `--confirm-code`, `doctor`, `master`, and `apex-*`.
+
 ## [0.5.1] - 2027-01-01
 
 ### Fixed
